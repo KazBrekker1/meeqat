@@ -13,11 +13,8 @@ export interface PrayerTimingItem {
 export type CacheMap = Record<string, CachedDay>; // key: YYYY-MM-DD
 
 /**
- * Payload for the `meeqat:tray:update` event (main window → tray window + tray
- * icon). Single source of truth for the IPC event contract — emitted by
- * usePrayerRuntime, consumed by tray.vue (popover) and tray.client.ts (menu-bar title).
- * All fields optional: the 1s watcher sends a live subset, the 30s watcher the
- * full snapshot.
+ * Payload for the tray popover snapshot (main window → Rust → tray window).
+ * Menu-bar title updates are driven natively in Rust from `set_tray_schedule`.
  */
 export interface TrayUpdatePayload {
   title?: string | null;
@@ -38,6 +35,8 @@ export interface TrayUpdatePayload {
   /** Set when the place's UTC offset differs from this device's (times are in device time). */
   timezoneNote?: string | null;
   timingsList?: PrayerTimingItem[];
+  /** Per-day main prayers keyed by YYYY-MM-DD so the popover rolls over at midnight while hidden. */
+  upcomingDays?: Record<string, PrayerTimingItem[]>;
 }
 
 export type TauriStore = {

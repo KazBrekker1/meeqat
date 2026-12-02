@@ -7,6 +7,19 @@ export const PRAYER_ORDER = [
   ["Isha", "Isha"],
 ] as const;
 
+export const EXTENDED_PRAYER_ORDER = [
+  ["Imsak", "Imsak"],
+  ["Fajr", "Fajr"],
+  ["Sunrise", "Sunrise"],
+  ["Dhuhr", "Dhuhr"],
+  ["Asr", "Asr"],
+  ["Maghrib", "Maghrib"],
+  ["Isha", "Isha"],
+  ["Midnight", "Midnight"],
+  ["Firstthird", "First Third"],
+  ["Lastthird", "Last Third"],
+] as const;
+
 export const MAIN_PRAYER_KEYS = ["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"] as const;
 export const MAIN_PRAYER_KEYS_SET = new Set<string>(MAIN_PRAYER_KEYS);
 

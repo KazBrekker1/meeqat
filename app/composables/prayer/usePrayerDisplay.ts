@@ -12,23 +12,11 @@ import { indexOfNextToday, flagPrayers } from "@/utils/prayerClock";
 import { formatHijriVerbose } from "@/utils/hijri";
 import {
   PRAYER_ORDER,
+  EXTENDED_PRAYER_ORDER,
   ADDITIONAL_PRAYER_KEYS_SET,
   PRAYER_DESCRIPTIONS,
 } from "@/constants/prayers";
 import type { PrayerTimingItem } from "@/utils/types";
-
-const EXTENDED_ORDER: [string, string][] = [
-  ["Imsak", "Imsak"],
-  ["Fajr", "Fajr"],
-  ["Sunrise", "Sunrise"],
-  ["Dhuhr", "Dhuhr"],
-  ["Asr", "Asr"],
-  ["Maghrib", "Maghrib"],
-  ["Isha", "Isha"],
-  ["Midnight", "Midnight"],
-  ["Firstthird", "First Third"],
-  ["Lastthird", "Last Third"],
-];
 
 export function usePrayerDisplay() {
   const state = usePrayerState();
@@ -115,7 +103,7 @@ export function usePrayerDisplay() {
     if (!state.timings.value) return [];
 
     const orderToUse = state.showAdditionalTimes.value
-      ? EXTENDED_ORDER
+      ? EXTENDED_PRAYER_ORDER
       : PRAYER_ORDER;
 
     return orderToUse

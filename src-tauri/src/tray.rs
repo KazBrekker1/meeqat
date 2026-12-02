@@ -1,25 +1,21 @@
-//! Menu-bar / system-tray popover, handled entirely in Rust.
+//! Menu-bar / system-tray popover and title, handled in Rust.
 //!
-//! This used to run in the main window's JavaScript: a tray click went to the main
-//! webview, which made ~8 awaited IPC round-trips to measure, place and show the
-//! popover. The main window is usually hidden when the tray is used, so macOS
-//! throttled that webview and every open crawled. It was also an ordinary window,
-//! which can't appear over another app's full-screen Space, and its placement mixed
-//! monitors with different scale factors.
-//!
-//! Now: the click is handled here, the popover is placed under the clicked icon on
-//! that icon's screen (`geometry`), and on macOS the window is an NSPanel that
-//! joins every Space — including full-screen ones — without activating the app or
-//! switching Spaces.
+//! Click handling, popover placement and the menu-bar countdown all live here rather
+//! than in the main window's JavaScript: the main window is usually hidden while the
+//! tray is used, so macOS throttles/suspends its WKWebView (which used to stall both
+//! clicks and countdown updates until the app was reopened). On macOS the popover is
+//! an NSPanel that joins every Space — including full-screen ones — without activating
+//! the app or switching Spaces.
 //!
 //! Placement on macOS is done in AppKit points, not through Tauri's "physical"
 //! positions: there, each screen's pixels are its points × its own scale, so with
 //! a Retina and a non-Retina display the pixel spaces overlap and a physical
 //! position doesn't name one spot (see `geometry::unscale_anchor`).
 
+mod clock;
 mod geometry;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -27,6 +23,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, Rect, WebviewWindow};
 #[cfg(not(target_os = "macos"))]
 use tauri::{PhysicalPosition, Position, Size};
+
+pub use clock::TrayPrayer;
 
 pub const TRAY_ID: &str = "meeqat-tray";
 const POPOVER: &str = "tray";
@@ -36,6 +34,9 @@ const MARGIN: f64 = 6.0;
 /// the press is delivered. A popover hidden this recently still counts as open for
 /// that press, so the click closes it instead of reopening it.
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
+/// Re-check the wall clock at least this often so sleep/wake and clock jumps are
+/// reflected in the menu-bar title promptly.
+const CLOCK_MAX_WAIT: Duration = Duration::from_secs(15);
 /// Windows can report a spurious blur right after an undecorated window is shown.
 #[cfg(not(target_os = "macos"))]
 const BLUR_GRACE: Duration = Duration::from_millis(300);
@@ -48,6 +49,16 @@ struct PopoverState {
     press_closes: bool,
 }
 
+#[derive(Default)]
+struct ClockState {
+    entries: Vec<TrayPrayer>,
+    offset_ms: i64,
+    generation: u64,
+}
+
+/// Rolling multi-day prayer schedule for the menu-bar countdown thread.
+pub struct TrayClock(Arc<(Mutex<ClockState>, Condvar)>);
+
 /// Latest tray data (prayer times, dates, place) from the main window. The popover
 /// pulls it on load, so it never depends on catching a one-off event.
 #[derive(Default)]
@@ -56,6 +67,9 @@ pub struct TraySnapshot(pub Mutex<Option<serde_json::Value>>);
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     app.manage(Mutex::new(PopoverState::default()));
     app.manage(TraySnapshot::default());
+
+    let clock = Arc::new((Mutex::new(ClockState::default()), Condvar::new()));
+    app.manage(TrayClock(clock.clone()));
 
     let popover = app
         .get_webview_window(POPOVER)
@@ -97,30 +111,82 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
-                button: MouseButton::Left,
+                button,
                 button_state,
                 rect,
                 ..
             } = event
             {
-                match button_state {
-                    MouseButtonState::Down => press(tray.app_handle()),
-                    MouseButtonState::Up => release(tray.app_handle(), rect),
+                let app = tray.app_handle();
+                match (button, button_state) {
+                    #[cfg(target_os = "macos")]
+                    (MouseButton::Right, MouseButtonState::Down) => {
+                        macos::popup_context_menu_async(app);
+                    }
+                    #[cfg(target_os = "macos")]
+                    (MouseButton::Left, MouseButtonState::Down) if macos::is_control_click(app) => {
+                        if let Ok(mut s) = app.state::<Mutex<PopoverState>>().lock() {
+                            s.press_closes = true;
+                        }
+                        macos::popup_context_menu_async(app);
+                    }
+                    (MouseButton::Left, MouseButtonState::Down) => press(app),
+                    (MouseButton::Left, MouseButtonState::Up) => release(app, rect),
+                    _ => {}
                 }
             }
         });
 
     // macOS shows a text title in the menu bar (the countdown); elsewhere an icon.
     #[cfg(target_os = "macos")]
-    let builder = builder.title("Meeqat");
+    let builder = builder.title(clock::DEFAULT_TITLE);
     #[cfg(not(target_os = "macos"))]
     let builder = match app.default_window_icon() {
         Some(icon) => builder.icon(icon.clone()),
         None => builder,
     };
 
-    builder.build(app)?;
+    let tray = builder.build(app)?;
+    #[cfg(target_os = "macos")]
+    macos::prepare_status_item(app, &tray);
+    #[cfg(not(target_os = "macos"))]
+    let _ = tray;
+
+    spawn_clock(app.clone(), clock);
     Ok(())
+}
+
+fn spawn_clock(app: AppHandle, shared: Arc<(Mutex<ClockState>, Condvar)>) {
+    std::thread::spawn(move || {
+        let (lock, wake) = &*shared;
+        let mut last_title = clock::DEFAULT_TITLE.to_string();
+
+        loop {
+            let (title, wait, seen_gen) = {
+                let s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let now = crate::notify::now_ms().saturating_add(s.offset_ms);
+                let (title, wait) = clock::title_at(&s.entries, now);
+                (title, wait, s.generation)
+            };
+
+            if title != last_title {
+                if let Some(tray) = app.tray_by_id(TRAY_ID) {
+                    if tray.set_title(Some(&title)).is_ok() {
+                        last_title = title;
+                    }
+                }
+            }
+
+            let s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if s.generation != seen_gen {
+                continue;
+            }
+            match wait {
+                Some(d) => drop(wake.wait_timeout(s, d.min(CLOCK_MAX_WAIT))),
+                None => drop(wake.wait(s)),
+            }
+        }
+    });
 }
 
 fn recently_hidden(app: &AppHandle) -> bool {
@@ -289,10 +355,36 @@ pub fn get_tray_snapshot(state: tauri::State<'_, TraySnapshot>) -> Option<serde_
     state.0.lock().ok().and_then(|s| s.clone())
 }
 
+/// Replace the rolling prayer schedule used by the Rust menu-bar countdown thread.
+#[tauri::command]
+pub fn set_tray_schedule(
+    state: tauri::State<'_, TrayClock>,
+    mut entries: Vec<TrayPrayer>,
+    offset_ms: Option<i64>,
+) {
+    entries.sort_by_key(|p| p.at_ms);
+    let (lock, wake) = &*state.0;
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    s.entries = entries;
+    s.offset_ms = offset_ms.unwrap_or(0);
+    s.generation = s.generation.wrapping_add(1);
+    wake.notify_all();
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
-    use tauri::{AppHandle, Rect, WebviewWindow};
+    use std::sync::Mutex;
+
+    use tauri::tray::TrayIcon;
+    use tauri::{AppHandle, Manager, Rect, WebviewWindow};
+    use tauri_nspanel::objc2_app_kit::{NSAutoresizingMaskOptions, NSEventModifierFlags, NSMenu};
     use tauri_nspanel::{tauri_panel, CollectionBehavior, ManagerExt, PanelLevel, StyleMask, WebviewWindowExt};
+
+    /// Detached status-item menu (only ever touched on the main thread).
+    struct SendMenu(Retained<NSMenu>);
+    unsafe impl Send for SendMenu {}
+
+    struct DetachedTrayMenu(Mutex<Option<SendMenu>>);
 
     tauri_panel! {
         panel!(TrayPanel {
@@ -329,6 +421,88 @@ mod macos {
         panel.set_event_handler(Some(handler.as_ref()));
         Ok(())
     }
+
+    /// Work around tray-icon 0.24's permanently attached `NSStatusItem.menu`:
+    ///
+    /// On newer macOS releases, AppKit intercepts left-clicks whenever `statusItem.menu`
+    /// is non-nil, swallowing `mouseDown:` / `mouseUp:` before `TrayTarget` sees them.
+    /// Detach the menu here and attach it only while popping it up on right-click (the
+    /// same fix tray-icon 0.25+ adopted). If a newer tray-icon already leaves it nil,
+    /// this stores `None` and becomes a no-op.
+    ///
+    /// Also make `TrayTarget` auto-resize with its button so title-width changes never
+    /// leave a dead click area on the right side of the menu-bar item.
+    pub fn prepare_status_item(app: &AppHandle, tray: &TrayIcon) {
+        let detached = tray
+            .with_inner_tray_icon(|inner| {
+                let mtm = MainThreadMarker::new()?;
+                let si = inner.ns_status_item()?;
+                if let Some(btn) = si.button(mtm) {
+                    let mask = NSAutoresizingMaskOptions::ViewWidthSizable
+                        | NSAutoresizingMaskOptions::ViewHeightSizable;
+                    for subview in btn.subviews().iter() {
+                        subview.setAutoresizingMask(mask);
+                    }
+                }
+                let menu = si.menu(mtm).map(SendMenu);
+                if menu.is_some() {
+                    si.setMenu(None);
+                }
+                menu
+            })
+            .ok()
+            .flatten();
+        app.manage(DetachedTrayMenu(Mutex::new(detached)));
+    }
+
+    pub fn is_control_click(app: &AppHandle) -> bool {
+        has_detached_menu(app) && NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Control)
+    }
+
+    fn has_detached_menu(app: &AppHandle) -> bool {
+        app.try_state::<DetachedTrayMenu>()
+            .and_then(|s| s.0.lock().ok().map(|m| m.is_some()))
+            .unwrap_or(false)
+    }
+
+    /// Show the detached context menu on the next main-loop turn (outside Tauri's
+    /// `tray.event_listeners` lock, because `performClick:` runs a nested modal loop).
+    pub fn popup_context_menu_async(app: &AppHandle) {
+        if !has_detached_menu(app) {
+            return;
+        }
+        super::hide(app);
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let h = handle.clone();
+            let _ = handle.run_on_main_thread(move || show_context_menu(&h));
+        });
+    }
+
+    fn show_context_menu(app: &AppHandle) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let menu = app
+            .try_state::<DetachedTrayMenu>()
+            .and_then(|s| s.0.lock().ok().and_then(|m| m.as_ref().map(|sm| sm.0.clone())));
+        let Some(menu) = menu else { return };
+
+        let status_item = app.tray_by_id(super::TRAY_ID).and_then(|tray| {
+            tray.with_inner_tray_icon(|inner| inner.ns_status_item().map(SendStatusItem))
+                .ok()
+                .flatten()
+        });
+        let Some(SendStatusItem(si)) = status_item else { return };
+
+        if let Some(button) = si.button(mtm) {
+            si.setMenu(Some(&menu));
+            // SAFETY: running on the main thread with a valid NSStatusBarButton.
+            unsafe { button.performClick(None) };
+            si.setMenu(None);
+        }
+    }
+
+    struct SendStatusItem(Retained<tauri_nspanel::objc2_app_kit::NSStatusItem>);
+    unsafe impl Send for SendStatusItem {}
 
     pub fn show_at(app: &AppHandle, rect: Rect) {
         // AppKit is main-thread only. Tray events arrive there already.

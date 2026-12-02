@@ -97,45 +97,56 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { MAIN_PRAYER_KEYS_SET } from "@/constants/prayers";
 import { moonPhase as lunarPhase } from "@/utils/moon/lunar";
-import { pad2 } from "@/utils/time";
+import { formatHijriVerbose } from "@/utils/hijri";
+import { getDateKey, pad2 } from "@/utils/time";
 import { flagPrayers, indexOfNextToday } from "@/utils/prayerClock";
-import { hidePopover } from "@/composables/useTrayPopover";
 import type { PrayerTimingItem, TrayUpdatePayload } from "@/utils/types";
 import { formatClock, prayerName } from "@/utils/together";
 import type { NativeActiveCall } from "@/utils/togetherNative";
 import { cue, loadSoundsPreference } from "@/utils/sounds";
 
 
-const hijriDate = ref<string>("");
-const receivedMoonPhase = ref<number | null>(null);
+const pushedHijriDate = ref<string>("");
 const city = ref<string>("");
 const countryCode = ref<string>("");
 const timezoneNote = ref<string>("");
 const prayers = ref<PrayerTimingItem[]>([]);
+const upcomingDays = ref<Record<string, PrayerTimingItem[]>>({});
 const coords = ref<{ lat: number | null; lng: number | null }>({ lat: null, lng: null });
 
 // --- Local clock ---------------------------------------------------------
-// The tray derives countdown / next-prayer / since LOCALLY from a ticking clock
-// rather than from a per-second push by the main window. The main window's timer
-// is throttled/paused while it's hidden (exactly when the tray is in use), which
-// previously froze the tray until the app was reopened. The tray webview is live
-// whenever it's shown, so its own interval keeps everything current.
+// The tray derives countdown / next-prayer / Hijri date / moon phase LOCALLY from
+// a ticking clock rather than from a per-second push by the main window. The main
+// window's timer is throttled/paused while it's hidden (exactly when the tray is in
+// use). The tray webview is live whenever it's shown, so its own clock + the 7-day
+// snapshot keep everything current even across midnight.
 const localNow = ref<Date>(new Date());
 let clockId: ReturnType<typeof setInterval> | null = null;
 const nowSec = computed(() => {
   const d = localNow.value;
   return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
 });
+const todayDateKey = computed(() => getDateKey(localNow.value));
 
 const hhmm = (min: number) => `${pad2(Math.floor(min / 60))}:${pad2(min % 60)}`;
 
-// Prefer the phase sent by the main window; before that arrives (or with no location
-// chosen yet) compute it locally, so the moon is never shown as a blank new moon.
-const moonPhase = computed(() => receivedMoonPhase.value ?? lunarPhase(localNow.value));
+const hijriDate = computed(() => {
+  void todayDateKey.value;
+  return formatHijriVerbose(localNow.value) ?? pushedHijriDate.value;
+});
+
+const moonPhase = computed(() => lunarPhase(localNow.value));
+
+// Today's prayers from the 7-day cache when available (rolls over at midnight while
+// the main window stays hidden), falling back to the last pushed single-day list.
+const activePrayers = computed(() => {
+  const forToday = upcomingDays.value[todayDateKey.value];
+  return forToday?.length ? forToday : prayers.value;
+});
 
 // Prayers decorated with LOCAL next/past flags (overriding any stale pushed flags).
 const decoratedPrayers = computed(() => {
-  const list = prayers.value.filter((p) => typeof p.minutes === "number");
+  const list = activePrayers.value.filter((p) => typeof p.minutes === "number");
   // All passed → next is tomorrow's first.
   return flagPrayers(list, indexOfNextToday(list, nowSec.value));
 });
@@ -238,7 +249,6 @@ async function fitWindowToContent() {
   }
 }
 
-let unlistenUpdate: UnlistenFn | null = null;
 let unlistenSnapshot: UnlistenFn | null = null;
 let unlistenShown: UnlistenFn | null = null;
 let unlistenFocus: UnlistenFn | null = null;
@@ -267,7 +277,7 @@ onMounted(async () => {
   // Data, fastest source first so the popover is never blank:
   // 1) the last snapshot this page saw (localStorage) paints immediately on launch;
   // 2) Rust's copy of the main window's latest snapshot (always current in-session);
-  // 3) live pushes: full snapshots when data changes, 1s updates for moon phase.
+  // 3) live snapshot pushes whenever the schedule, city or settings change.
   try {
     const cached = localStorage.getItem(SNAPSHOT_KEY);
     if (cached) applyPayload(JSON.parse(cached));
@@ -278,7 +288,6 @@ onMounted(async () => {
     applyPayload(payload);
     saveSnapshot(payload);
   });
-  unlistenUpdate = await listen<TrayUpdatePayload>("meeqat:tray:update", ({ payload }) => applyPayload(payload));
   unlistenShown = await listen("meeqat:tray:shown", () => {
     localNow.value = new Date();
   });
@@ -314,12 +323,11 @@ function saveSnapshot(payload: TrayUpdatePayload) {
   }
 }
 
-// We only consume the slowly-changing data (prayer times, dates, place, moon phase);
-// countdown/next/since are derived locally from the tray's own clock.
+// We only consume the slowly-changing data (prayer times, dates, place);
+// countdown/next/Hijri/moon phase are derived locally from the tray's own clock.
 function applyPayload(payload: TrayUpdatePayload) {
   if (!payload) return;
-  if (payload.hijriDate) hijriDate.value = payload.hijriDate;
-  if (typeof payload.moonPhase === "number") receivedMoonPhase.value = payload.moonPhase;
+  if (payload.hijriDate) pushedHijriDate.value = payload.hijriDate;
   if (payload.city) city.value = payload.city;
   if (payload.countryCode !== undefined) countryCode.value = payload.countryCode;
   if (payload.lat !== undefined && payload.lng !== undefined) coords.value = { lat: payload.lat, lng: payload.lng };
@@ -331,10 +339,13 @@ function applyPayload(payload: TrayUpdatePayload) {
     // Sent with every full snapshot (null when it doesn't apply).
     timezoneNote.value = payload.timezoneNote ?? "";
   }
+  if (payload.upcomingDays && Object.keys(payload.upcomingDays).length) {
+    upcomingDays.value = payload.upcomingDays;
+  }
   // Fallback: parse Hijri date from dateLine if individual field not provided
   if (payload.dateLine && !payload.hijriDate) {
     for (const part of payload.dateLine.split(" | ")) {
-      if (part.startsWith("Hijri: ")) hijriDate.value = part.replace("Hijri: ", "");
+      if (part.startsWith("Hijri: ")) pushedHijriDate.value = part.replace("Hijri: ", "");
     }
   }
 }
@@ -342,9 +353,6 @@ function applyPayload(payload: TrayUpdatePayload) {
 onBeforeUnmount(() => {
   resizeObserver?.disconnect();
   if (clockId) clearInterval(clockId);
-  if (unlistenUpdate) {
-    unlistenUpdate();
-  }
   unlistenSnapshot?.();
   unlistenShown?.();
   unlistenCalls?.();
@@ -361,12 +369,18 @@ async function startDrag() {
   }
 }
 
+// The popover is shown, placed and hidden in Rust (src-tauri/src/tray.rs; an NSPanel on macOS so it
+// can appear over full-screen apps): the page only asks it to hide.
 async function closeOverlay() {
-  await hidePopover();
+  try {
+    await invoke("hide_tray_popover");
+  } catch (e) {
+    console.error("[TrayPage] Failed to hide popover:", e);
+  }
 }
 
 async function openApp() {
-  await hidePopover();
+  await closeOverlay();
   const main = await WebviewWindow.getByLabel("main") || WebviewWindow.getCurrent();
   await main.show();
   await main.setFocus();

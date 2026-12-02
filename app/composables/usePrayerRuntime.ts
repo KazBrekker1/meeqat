@@ -1,10 +1,13 @@
-import { emit } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import { watchDebounced, watchThrottled } from "@vueuse/core";
+import { watchDebounced } from "@vueuse/core";
 import { getCityCoordinates, getCityTimezone } from "@/constants/cities";
-import { MAIN_PRAYER_KEYS_SET } from "@/constants/prayers";
+import {
+  MAIN_PRAYER_KEYS_SET,
+  PRAYER_ORDER,
+  EXTENDED_PRAYER_ORDER,
+} from "@/constants/prayers";
 import { moonPhase as lunarPhase } from "@/utils/moon/lunar";
-import { formatGregorianVerbose } from "@/utils/format";
+import { formatGregorianVerbose, formatMinutesLocal } from "@/utils/format";
 import { formatHijriVerbose } from "@/utils/hijri";
 import { getPlatform } from "@/utils/platform";
 import {
@@ -13,11 +16,11 @@ import {
   getUtcOffsetMinutes,
   formatUtcOffset,
 } from "@/utils/time";
-import type { TrayUpdatePayload } from "@/utils/types";
+import type { PrayerTimingItem, TrayUpdatePayload } from "@/utils/types";
 
 function createPrayerRuntime() {
   const prayer = usePrayerTimes();
-  const { getNow } = useMockTime();
+  const { getNow, mockTimeOffsetMs } = useMockTime();
   const {
     timingsList,
     selectedMethodId,
@@ -138,34 +141,60 @@ function createPrayerRuntime() {
 
   // The tray icon and popover exist on desktop only.
   if (getPlatform() === "desktop") {
-    // Tray title + countdown update — throttle 1s (countdown changes every second)
-    watchThrottled(
-      [nextPrayerLabel, countdownToNext, previousPrayerLabel, timeSincePrevious],
+    const TRAY_HORIZON_DAYS = 7;
+
+    // Push a rolling multi-day prayer schedule to Rust, which drives the menu-bar
+    // countdown title on its own background thread. That keeps the tray updating
+    // on every minute boundary and across midnight even while the main window is
+    // hidden and macOS throttles/suspends this WKWebView.
+    watchDebounced(
+      [timingsList, prayer.showAdditionalTimes, prayer.cacheVersion, mockTimeOffsetMs],
       async () => {
         try {
-          const titleCountdown = (countdownToNext.value ?? "")
-            .split(":")
-            .slice(0, 2)
-            .join(":");
-          const title =
-            nextPrayerLabel.value && titleCountdown
-              ? `${nextPrayerLabel.value} in ${titleCountdown}`
-              : null;
+          const offsetMs = mockTimeOffsetMs.value;
+          const todayList = (timingsList.value || []).filter(
+            (t) => typeof t.minutes === "number",
+          );
+          if (!todayList.length) {
+            await invoke("set_tray_schedule", { entries: [], offsetMs });
+            return;
+          }
 
-          await emit("meeqat:tray:update", {
-            title,
-            moonPhase: moonPhase.value,
-            now: nowHHMM.value,
-            nextPrayerLabel: nextPrayerLabel.value,
-            countdown: countdownToNext.value,
-            sincePrayerLabel: previousPrayerLabel.value ?? "",
-            sinceTime: timeSincePrevious.value ?? "",
-          } satisfies TrayUpdatePayload);
+          const order = prayer.showAdditionalTimes.value
+            ? EXTENDED_PRAYER_ORDER
+            : PRAYER_ORDER;
+          const wanted = order.map(([key, label]) => ({ key, label }));
+          let days = await prayer.getUpcomingDays(TRAY_HORIZON_DAYS, wanted).catch(() => []);
+
+          if (!days.length) {
+            const now = getNow();
+            const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+            days = [{
+              dateKey: "",
+              date: base,
+              prayers: todayList.map((t) => ({
+                key: t.key,
+                label: t.label,
+                minutes: t.minutes!,
+              })),
+            }];
+          }
+
+          const entries: Array<{ atMs: number; label: string }> = [];
+          for (const day of days) {
+            for (const p of day.prayers) {
+              const at = new Date(day.date);
+              at.setHours(0, 0, 0, 0);
+              at.setMinutes(p.minutes, 0, 0);
+              entries.push({ atMs: at.getTime(), label: p.label });
+            }
+          }
+          await invoke("set_tray_schedule", { entries, offsetMs });
         } catch {
-          // ignore emit errors
+          // ignore invoke errors
         }
       },
-      { throttle: 1000 },
+      { debounce: 250, immediate: true },
     );
 
     // Tray full data update. Debounced, not throttled: a 30s throttle held back the
@@ -177,6 +206,8 @@ function createPrayerRuntime() {
         gregorianDateVerbose,
         hijriDateVerbose,
         timingsList,
+        prayer.cacheVersion,
+        prayer.is24Hour,
         () => locationMode.value === "gps" ? (gpsCity.value ?? "GPS") : selectedCity.value,
         () => locationMode.value === "gps" ? "" : selectedCountry.value,
         activeCoords,
@@ -200,6 +231,23 @@ function createPrayerRuntime() {
           // Times not loaded yet: wait for them rather than sending the tray an empty list.
           if (!list.length) return;
 
+          // Include upcoming days so the popover can switch to each day's actual
+          // prayer times across midnight even if the main window stays hidden.
+          const upcomingDays: Record<string, PrayerTimingItem[]> = {};
+          const cachedDays = await prayer.getUpcomingDays(TRAY_HORIZON_DAYS).catch(() => []);
+          for (const day of cachedDays) {
+            const items = day.prayers
+              .filter((p) => MAIN_PRAYER_KEYS_SET.has(p.key))
+              .sort((a, b) => a.minutes - b.minutes)
+              .map((p) => ({
+                key: p.key,
+                label: p.label,
+                minutes: p.minutes,
+                time: formatMinutesLocal(p.minutes, prayer.is24Hour.value),
+              }));
+            if (items.length) upcomingDays[day.dateKey] = items;
+          }
+
           // Rust keeps this snapshot and hands it to the tray popover on load, so the
           // popover never depends on having caught a one-off event.
           await invoke("set_tray_snapshot", { payload: {
@@ -211,6 +259,7 @@ function createPrayerRuntime() {
             sincePrayerLabel: previousPrayerLabel.value ?? "",
             sinceTime: timeSincePrevious.value ?? "",
             timingsList: list,
+            upcomingDays: Object.keys(upcomingDays).length ? upcomingDays : undefined,
             city:
               locationMode.value === "gps"
                 ? (gpsCity.value ?? "GPS")

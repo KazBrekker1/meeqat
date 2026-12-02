@@ -11,8 +11,6 @@
     "core:window:default",
     "core:window:allow-hide",
     "core:resources:default",
-    "core:tray:allow-get-by-id",
-    "core:tray:allow-set-title",
     "notification:default",
     "store:default",
     "os:default",

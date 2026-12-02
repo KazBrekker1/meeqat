@@ -56,6 +56,8 @@ pub fn run() {
             #[cfg(desktop)]
             tray::get_tray_snapshot,
             #[cfg(desktop)]
+            tray::set_tray_schedule,
+            #[cfg(desktop)]
             notify::schedule_notifications,
             #[cfg(desktop)]
             notify::cancel_notifications,
