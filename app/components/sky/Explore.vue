@@ -3,6 +3,7 @@
        Open while the route has ?sky=1, so Android back, Esc and × all close it the same way. -->
   <Teleport to="body">
     <Transition
+      appear
       enter-active-class="transition duration-200 ease-out"
       enter-from-class="opacity-0"
       leave-active-class="transition duration-150 ease-in"
@@ -67,8 +68,8 @@ const wantOpen = computed(() => route.query.sky === "1");
 watch(
   [wantOpen, available],
   ([want, ok]) => {
-    if (want && ok && !isOpen.value) open();
-    else if (!want && isOpen.value) close();
+    if (want && ok && !isOpen.value) explore.open();
+    else if (!want && isOpen.value) explore.close();
   },
   { immediate: true },
 );
@@ -78,24 +79,6 @@ watch(explore.closeRequests, () => {
 
 // Explore opens on exactly the home sky, so nothing is redrawn while the page fades and the
 // Moon shrinks to its sky size; closing cross-fades the sky back. RealSky runs both (on the GPU).
-function open() {
-  const b = explore.backdrop;
-  explore.stopGlide();
-  explore.view.value = { alt: b.alt, az: b.az, fovDeg: b.fovDeg };
-  time.value = null;
-  selection.value = null;
-  explore.moonHidden.value = true;
-  isOpen.value = true;
-}
-
-function close() {
-  explore.stopGlide();
-  selection.value = null;
-  explore.hoverFigure.value = -1;
-  explore.leaving.value = true;
-  isOpen.value = false;
-  time.value = null;
-}
 
 /** Leaves through the router, so the history entry that opened explore is consumed. */
 function requestClose() {
@@ -104,13 +87,7 @@ function requestClose() {
 }
 
 onBeforeUnmount(() => {
-  if (!isOpen.value) return;
-  explore.stopGlide();
-  isOpen.value = false;
-  time.value = null;
-  selection.value = null;
-  explore.moonHidden.value = false;
-  explore.leaving.value = false;
+  if (isOpen.value) explore.reset();
 });
 
 // ── Time slider ────────────────────────────────────────────────────────────

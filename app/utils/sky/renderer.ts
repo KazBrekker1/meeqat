@@ -3,7 +3,7 @@
 import type { SkyCatalog } from "./catalog";
 import type { Camera } from "./view";
 import { LINE_FS, LINE_VS, SKY_FS, SKY_VS, STAR_FS, STAR_VS } from "./shaders";
-import { mulMat, toColumnMajor, type Mat3 } from "./vec";
+import { cameraToColumnMajor, type Mat3 } from "./vec";
 
 export interface SkyFrame {
   /** J2000 equatorial → horizon */
@@ -43,8 +43,17 @@ function program(gl: WebGLRenderingContext, vs: string, fs: string): Prog {
   gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fs));
   gl.linkProgram(p);
   if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(`sky program: ${gl.getProgramInfoLog(p)}`);
-  const us = new Map<string, WebGLUniformLocation | null>();
-  return { p, u: (n) => (us.has(n) ? us.get(n)! : (us.set(n, gl.getUniformLocation(p, n)), us.get(n)!)), a: (n) => gl.getAttribLocation(p, n) };
+  // Locations never change for a linked program: look each one up once, not per frame.
+  const us = new Map<string, WebGLUniformLocation | null>(), as = new Map<string, number>();
+  return {
+    p,
+    u: (n) => (us.has(n) ? us.get(n)! : (us.set(n, gl.getUniformLocation(p, n)), us.get(n)!)),
+    a: (n) => {
+      let loc = as.get(n);
+      if (loc === undefined) as.set(n, (loc = gl.getAttribLocation(p, n)));
+      return loc;
+    },
+  };
 }
 
 /** Interleaved per-star data: x, y, z, magnitude, B−V. */
@@ -152,8 +161,8 @@ export function createSkyRenderer(canvas: HTMLCanvasElement, cat: SkyCatalog, on
         canvas.height = cam.h;
       }
       gl.viewport(0, 0, cam.w, cam.h);
-      toColumnMajor(mulMat([...cam.r, ...cam.u, ...cam.f] as Mat3, f.rot), m);
-      const hz = [f.rot[6], f.rot[7], f.rot[8]] as const;
+      cameraToColumnMajor(m, cam.r, cam.u, cam.f, f.rot);
+      const hz0 = f.rot[6], hz1 = f.rot[7], hz2 = f.rot[8]; // the horizon's pole in J2000
 
       gl.disable(gl.BLEND);
       gl.useProgram(sky.p);
@@ -169,7 +178,7 @@ export function createSkyRenderer(canvas: HTMLCanvasElement, cat: SkyCatalog, on
       gl.enable(gl.BLEND);
       gl.useProgram(line.p);
       common(line, f);
-      gl.uniform3f(line.u("u_hz"), ...hz);
+      gl.uniform3f(line.u("u_hz"), hz0, hz1, hz2);
       gl.uniform1f(line.u("u_width"), f.lineWidth);
       gl.uniform1f(line.u("u_fig"), f.figure);
       gl.uniform1f(line.u("u_below"), BELOW);
@@ -180,17 +189,20 @@ export function createSkyRenderer(canvas: HTMLCanvasElement, cat: SkyCatalog, on
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, lineIdx);
       const l1 = attrib(line, "a_a", 3, 36, 0), l2 = attrib(line, "a_b", 3, 36, 12), l3 = attrib(line, "a_meta", 3, 36, 24);
       gl.drawElements(gl.TRIANGLES, lines.index.length, gl.UNSIGNED_SHORT, 0);
-      [l1, l2, l3].forEach((l) => gl.disableVertexAttribArray(l));
+      gl.disableVertexAttribArray(l1);
+      gl.disableVertexAttribArray(l2);
+      gl.disableVertexAttribArray(l3);
 
       gl.useProgram(star.p);
       common(star, f);
-      gl.uniform3f(star.u("u_hz"), ...hz);
+      gl.uniform3f(star.u("u_hz"), hz0, hz1, hz2);
       gl.uniform1f(star.u("u_scale"), f.starScale);
       gl.uniform1f(star.u("u_below"), BELOW);
       gl.bindBuffer(gl.ARRAY_BUFFER, starBuf);
       const s1 = attrib(star, "a_dir", 3, 20, 0), s2 = attrib(star, "a_magbv", 2, 20, 12);
       gl.drawArrays(gl.POINTS, 0, cat.starMag.length);
-      [s1, s2].forEach((l) => gl.disableVertexAttribArray(l));
+      gl.disableVertexAttribArray(s1);
+      gl.disableVertexAttribArray(s2);
     },
     dispose() {
       canvas.removeEventListener("webglcontextlost", onContextLost);

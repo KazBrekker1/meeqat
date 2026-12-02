@@ -121,7 +121,7 @@
       v-for="(p, i) in prayers"
       :key="p.key"
       class="absolute rounded-full bg-transparent border-0 p-0 cursor-pointer appearance-none focus:outline-none"
-      :style="{ left: hotspot(i).x - hot / 2 + 'px', top: hotspot(i).y - hot / 2 + 'px', width: hot + 'px', height: hot + 'px' }"
+      :style="{ left: hotspots[i]!.x - hot / 2 + 'px', top: hotspots[i]!.y - hot / 2 + 'px', width: hot + 'px', height: hot + 'px' }"
       @mouseenter="enter(i)"
       @mousemove="onMove"
       @mouseleave="leave(i)"
@@ -247,7 +247,7 @@ function kick() {
 function enter(i: number) {
   targets[i] = hoverA;
   hovered.value = props.prayers[i]!.key;
-  const a = hotspot(i);
+  const a = hotspots.value[i]!;
   cursor.x = a.x;
   cursor.y = a.y;
   kick();
@@ -287,7 +287,8 @@ const points = computed(() =>
     return { ...p, ...ptAt(t, outerR(t) - props.size * 0.016, C, C) };
   })
 );
-const hotspot = (i: number) => ptAt(fracs.value[i]!, Ro + baseA, C, C);
+// Where each prayer's tap target sits; only a new schedule moves them.
+const hotspots = computed(() => fracs.value.map((t) => ptAt(t, Ro + baseA, C, C)));
 
 const nowSecNorm = computed(() =>
   props.nowSeconds == null ? null : ((props.nowSeconds % 86400) + 86400) % 86400
@@ -330,9 +331,12 @@ const f2 = (n: number) => n.toFixed(2);
 // The arms live between the moon's limb and the ring's outer contour.
 const limbPath = `M ${f2(C - moonR)},${f2(C)} a ${f2(moonR)},${f2(moonR)} 0 1,0 ${f2(2 * moonR)},0 a ${f2(moonR)},${f2(moonR)} 0 1,0 ${f2(-2 * moonR)},0 Z`;
 const armClip = computed(() => `path(evenodd, '${outerPath.value} ${limbPath}')`);
+// The angle as a string first: computeds only notify when their value changes, so the style
+// object below is rebuilt when the rounded angle moves, not on every 1 s tick.
+const armAngle = computed(() => (nowFrac.value * 360).toFixed(2));
 const armTurn = computed(() => ({
   transformOrigin: `${C}px ${C}px`,
-  transform: `rotate(${(nowFrac.value * 360).toFixed(2)}deg)`,
+  transform: `rotate(${armAngle.value}deg)`,
   willChange: "transform",
 }));
 
@@ -344,14 +348,17 @@ function instantAt(min: number): Date {
   d.setHours(0, 0, 0, 0);
   return new Date(d.getTime() + min * 60_000);
 }
+// The sun and the day only change in whole minutes: quantise once so the solar trig and the
+// date string run once a minute, not on every 1 s tick (nowMin ticks with nowSeconds).
+const minuteOfDay = computed(() => Math.floor(nowMin.value));
 // Real (apparent) sun altitude now, in degrees; null without a place.
 const sunAlt = computed(() =>
-  hasPlace.value ? sunAltitudeDeg(instantAt(nowMin.value), props.lat!, props.lng!) : null
+  hasPlace.value ? sunAltitudeDeg(instantAt(minuteOfDay.value), props.lat!, props.lng!) : null
 );
 // Shadow length (in gnomon heights) that exactly reaches the prayer path: today's
 // ʿAṣr. Recomputed only when the day, place or ʿAṣr time changes.
 const dayKey = computed(() => {
-  void nowMin.value;
+  void minuteOfDay.value;
   return getNow().toDateString();
 });
 const asrShadow = computed(() => {
@@ -365,12 +372,18 @@ const asrShadow = computed(() => {
   return cotD(best) + 1;
 });
 // Without a place, fall back to the prayer times: sun up between Sunrise and Maghrib.
+const sunriseMin = computed(() => {
+  const p = props.prayers.find((x) => x.key === "sunrise");
+  return p ? toMin(p.time) : null;
+});
+const maghribMin = computed(() => {
+  const p = props.prayers.find((x) => x.key === "maghrib");
+  return p ? toMin(p.time) : null;
+});
 const altOrGuess = computed(() => {
   if (sunAlt.value != null) return sunAlt.value;
-  const sr = props.prayers.find((p) => p.key === "sunrise");
-  const ss = props.prayers.find((p) => p.key === "maghrib");
-  if (!sr || !ss) return -18;
-  return nowMin.value >= toMin(sr.time) && nowMin.value < toMin(ss.time) ? 30 : -18;
+  if (sunriseMin.value == null || maghribMin.value == null) return -18;
+  return minuteOfDay.value >= sunriseMin.value && minuteOfDay.value < maghribMin.value ? 30 : -18;
 });
 // Cross-fade weights; the arms need a real sun position.
 const gn = computed(() => {
@@ -445,8 +458,8 @@ const oneLineText = computed(
 // (≈±54° of the bottom); if the text is too long for the cap, shrink the font
 // rather than let it wrap round and twist.
 const SPAN_CAP = 0.3;
-function fitBanner(text: string, r: number) {
-  const spanAt = (f: number) => (text.length * f * 0.6 * 1.15) / (2 * Math.PI * r);
+function fitBanner(len: number, r: number) {
+  const spanAt = (f: number) => (len * f * 0.6 * 1.15) / (2 * Math.PI * r);
   let font = bannerFont;
   const need = spanAt(font);
   if (need > SPAN_CAP) font = Math.max(9, Math.round((font * SPAN_CAP) / need));
@@ -461,20 +474,19 @@ function bottomArcD(r: number, span: number) {
   );
   return pts.map((p, i) => `${i ? "L" : "M"} ${p.x.toFixed(2)} ${p.y.toFixed(2)}`).join(" ");
 }
-// until on the inner line (higher on screen), since one line further out.
-const untilBanner = computed(() => {
-  const f = fitBanner(untilText.value, Rbanner);
-  return { ...f, d: bottomArcD(Rbanner, f.span) };
-});
-const sinceBanner = computed(() => {
-  const r = Rbanner + LINE_OFF;
-  const f = fitBanner(sinceText.value, r);
+// The geometry depends on the caption's length only (not its digits), so each banner is keyed
+// by that number: the 22-point arc is rebuilt when the text grows or shrinks, not every second.
+const untilLen = computed(() => untilText.value.length);
+const sinceLen = computed(() => sinceText.value.length);
+const oneLen = computed(() => oneLineText.value.length);
+function banner(len: number, r: number) {
+  const f = fitBanner(len, r);
   return { ...f, d: bottomArcD(r, f.span) };
-});
-const oneBanner = computed(() => {
-  const f = fitBanner(oneLineText.value, Rbanner);
-  return { ...f, d: bottomArcD(Rbanner, f.span) };
-});
+}
+// until on the inner line (higher on screen), since one line further out.
+const untilBanner = computed(() => banner(untilLen.value, Rbanner));
+const sinceBanner = computed(() => banner(sinceLen.value, Rbanner + LINE_OFF));
+const oneBanner = computed(() => banner(oneLen.value, Rbanner));
 
 const minByKey = (k: string) => {
   const p = props.prayers.find((x) => x.key === k);

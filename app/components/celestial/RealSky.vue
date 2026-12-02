@@ -68,10 +68,18 @@ let lastSky: SkyState | null = null;
 let bodies: OverlayBody[] = [];
 let starXY = new Float32Array(0);
 let vertXY = new Float32Array(0);
+/** What starXY / vertXY were projected for (a new frame brings a new camera, a new minute a new sky). */
+let projectedCam: Camera | null = null;
+let projectedSky: SkyState | null = null;
+/** Where the orbit's Moon (and so the sky's centre) was last drawn, device px. */
+let drawnAnchor: { x: number; y: number; r: number } | null = null;
+
+/** Qibla bearing in radians; changes with the place only. */
+const qiblaAz = computed(() => qiblaBearing(props.lat, props.lng) * RAD);
 
 function setStatus(s: SkyStatus) {
   status = s;
-  explore.available.value = s === "ready";
+  explore.setAvailable(s === "ready");
   emit("status", s);
 }
 
@@ -168,6 +176,7 @@ function frame() {
   const t0 = performance.now();
   const { w, h, dpr } = fit();
   const a = anchorPoint(w, h, dpr);
+  drawnAnchor = a;
   const now = getNow();
   const s = skyFor(props.interactive ? (explore.time.value ?? now) : now);
   // Behind the page: the Moon's direction under the orbit's Moon, the sky scaled to its disc.
@@ -211,7 +220,7 @@ function frame() {
     dpr,
     explore: !!props.interactive,
     figure,
-    qiblaAz: props.interactive ? qiblaBearing(props.lat, props.lng) * RAD : null,
+    qiblaAz: props.interactive ? qiblaAz.value : null,
     moon: moonDraw,
   };
   renderer.draw(frameArgs);
@@ -258,7 +267,6 @@ function endFlight() {
 
 /** Opening: explore starts on the home sky, so the sky stays put; the Moon shrinks in place to its sky size. */
 function flyOpen() {
-  explore.leaving.value = false;
   const src = orbitMoonCanvas();
   if (!src || !lastCam || !root.value) return requestFrame();
   const from = placeFlyer(src), dpr = dprNow();
@@ -302,13 +310,13 @@ function flyClose() {
     snap.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 250, easing: "ease-out", fill: "forwards" }).finished.then(() => {
       snap.style.display = "none";
       snap.width = snap.height = 0;
-      explore.leaving.value = false;
+      explore.finishLeave();
     }, () => {});
-  } else explore.leaving.value = false;
+  } else explore.finishLeave();
 
   const src = orbitMoonCanvas();
   if (!src || !root.value) {
-    explore.moonHidden.value = false;
+    explore.moonLanded();
     return;
   }
   const to = placeFlyer(src);
@@ -318,7 +326,7 @@ function flyClose() {
   anim.finished.then(() => {
     if (flying !== anim) return;
     endFlight();
-    explore.moonHidden.value = false;
+    explore.moonLanded();
   }, () => {});
 }
 
@@ -351,8 +359,12 @@ function onVisibility() {
   else requestFrame();
 }
 
+/** Scrolling a modal or drawer moves nothing behind the page; only redraw when the orbit's Moon moved. */
 function onScroll() {
-  if (!props.interactive) requestFrame();
+  if (props.interactive || !root.value) return;
+  const dpr = dprNow(), a = anchorPoint(Math.round(root.value.clientWidth * dpr), Math.round(root.value.clientHeight * dpr), dpr), d = drawnAnchor;
+  if (d && Math.abs(a.x - d.x) < 0.01 && Math.abs(a.y - d.y) < 0.01 && Math.abs(a.r - d.r) < 0.01) return;
+  requestFrame();
 }
 
 async function start() {
@@ -370,7 +382,7 @@ async function start() {
   renderer ??= createSkyRenderer(canvas, cat, (lost) => {
     if (lost) {
       setStatus("lost");
-      if (props.interactive) explore.closeRequests.value++;
+      if (props.interactive) explore.requestClose();
     } else {
       setStatus("ready");
       requestFrame();
@@ -405,9 +417,8 @@ onBeforeUnmount(() => {
   endFlight();
   renderer?.dispose();
   renderer = null;
-  explore.available.value = false;
-  explore.moonHidden.value = false;
-  explore.leaving.value = false;
+  explore.setAvailable(false);
+  explore.settle();
 });
 
 watch(
@@ -430,8 +441,7 @@ watch(
     cancelAnimationFrame(inertiaFrame);
     if (textCanvas.value) textCanvas.value.style.cursor = "";
     if (!renderer || !cat) {
-      explore.moonHidden.value = false;
-      explore.leaving.value = false;
+      explore.settle();
       return;
     }
     if (on) flyOpen();
@@ -539,10 +549,21 @@ function zoomBy(factor: number, clientX: number, clientY: number) {
 function hitAt(clientX: number, clientY: number): SkyPick | null {
   if (!lastCam || !lastSky || !cat || !root.value) return null;
   const base = root.value.getBoundingClientRect(), dpr = dprNow();
-  if (starXY.length !== cat.starMag.length * 2) starXY = new Float32Array(cat.starMag.length * 2);
-  if (vertXY.length !== (cat.lineDirs.length / 3) * 2) vertXY = new Float32Array((cat.lineDirs.length / 3) * 2);
-  projectAll(lastCam, lastSky.rot, cat.starDirs, starXY);
-  projectAll(lastCam, lastSky.rot, cat.lineDirs, vertXY);
+  if (starXY.length !== cat.starMag.length * 2) {
+    starXY = new Float32Array(cat.starMag.length * 2);
+    projectedCam = null;
+  }
+  if (vertXY.length !== (cat.lineDirs.length / 3) * 2) {
+    vertXY = new Float32Array((cat.lineDirs.length / 3) * 2);
+    projectedCam = null;
+  }
+  // Hover fires at pointer rate; the projection only changes with the frame.
+  if (projectedCam !== lastCam || projectedSky !== lastSky) {
+    projectAll(lastCam, lastSky.rot, cat.starDirs, starXY);
+    projectAll(lastCam, lastSky.rot, cat.lineDirs, vertXY);
+    projectedCam = lastCam;
+    projectedSky = lastSky;
+  }
   const hit = pick({
     x: (clientX - base.left) * dpr,
     y: (clientY - base.top) * dpr,

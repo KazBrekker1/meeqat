@@ -13,6 +13,7 @@ import {
   type CityParams,
 } from "@/utils/api";
 import { parsePrayerCalendarResponse } from "@/utils/schemas";
+import { createSerialQueue } from "@/utils/async";
 
 // --- Cache configuration ---
 const CACHE_STALE_MS = 24 * 60 * 60 * 1000;
@@ -20,12 +21,7 @@ const CLEANUP_DAYS = 7;
 
 // Every write is a read-modify-write of one store key, so writes run one at a
 // time (module-level: the composable is instantiated more than once).
-let writeQueue: Promise<unknown> = Promise.resolve();
-function serialise<T>(task: () => Promise<T>): Promise<T> {
-  const run = writeQueue.then(task, task);
-  writeQueue = run.catch(() => {});
-  return run;
-}
+const writes = createSerialQueue();
 
 export function usePrayerCache() {
   // --- Low-level cache access ---
@@ -68,7 +64,7 @@ export function usePrayerCache() {
     optionsKey: string,
     entries: Record<string, CachedDay>,
   ): Promise<void> {
-    await serialise(async () => {
+    await writes.enqueue(async () => {
       const cache = await getCacheForOptions(optionsKey);
       Object.assign(cache, entries);
       removeOldEntries(cache);
@@ -99,7 +95,7 @@ export function usePrayerCache() {
    * store grows by one map per place ever picked (and per GPS fix).
    */
   async function removeOtherLocations(optionsKey: string): Promise<void> {
-    await serialise(async () => {
+    await writes.enqueue(async () => {
       const store = await getCacheStore();
       if (!store.keys || !store.delete) return;
       const keep = cacheStoreKey(optionsKey);

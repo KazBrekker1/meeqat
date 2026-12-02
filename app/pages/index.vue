@@ -29,7 +29,7 @@
             <!-- Hidden on phones: the status bar shows the time, and the header needs the room. -->
             <span class="hidden sm:inline text-sm tabular-nums font-mono text-white/55 shrink-0">{{ currentTimeString }}</span>
             <UButton icon="lucide:compass" size="xs" variant="ghost" color="neutral" class="text-white/70 shrink-0" aria-label="Show Qibla direction" @click="openQiblaModal" />
-            <UButton icon="heroicons:cog-6-tooth-20-solid" size="xs" variant="ghost" color="neutral" class="text-white/70 shrink-0" aria-label="Open settings" @click="openSettingsModal" />
+            <UButton icon="lucide:settings" size="xs" variant="ghost" color="neutral" class="text-white/70 shrink-0" aria-label="Open settings" @click="openSettingsModal" />
           </div>
         </header>
 
@@ -161,7 +161,8 @@
     </CelestialSkyBackground>
 
     <!-- Calendar Drawer -->
-    <PrayerCalendarDrawer
+    <LazyPrayerCalendarDrawer
+      v-if="mountedCalendar"
       v-model:open="showCalendarDrawer"
       v-model:calendar-date="calendarDate"
       v-model:calendar-placeholder="calendarPlaceholder"
@@ -177,20 +178,20 @@
     />
 
     <!-- Settings Modal -->
-    <PrayerSettingsModal v-model="showSettingsModal" />
+    <LazyPrayerSettingsModal v-if="mountedSettings" v-model="showSettingsModal" />
 
     <!-- Location Modal (opened from the header) -->
-    <PrayerLocationModal v-model:open="showLocationModal" />
+    <LazyPrayerLocationModal v-if="mountedLocation" v-model:open="showLocationModal" />
 
     <!-- Qibla Modal (opened from the header) -->
-    <UModal v-model:open="showQiblaModal" title="Qibla" description="Direction to the Kaaba in Makkah">
+    <UModal v-if="mountedQibla" v-model:open="showQiblaModal" title="Qibla" description="Direction to the Kaaba in Makkah">
       <template #body>
-        <PrayerQiblaCompass :lat="activeCoords?.lat ?? null" :lng="activeCoords?.lng ?? null" />
+        <LazyPrayerQiblaCompass :lat="activeCoords?.lat ?? null" :lng="activeCoords?.lng ?? null" />
       </template>
     </UModal>
 
     <!-- Explore the sky (opened by tapping the Moon; ?sky=1) -->
-    <SkyExplore v-if="activeCoords" :lat="activeCoords.lat" :lng="activeCoords.lng" :stops="exploreStops" />
+    <LazySkyExplore v-if="activeCoords && mountedSky" :lat="activeCoords.lat" :lng="activeCoords.lng" :stops="exploreStops" />
   </div>
 </template>
 
@@ -208,6 +209,23 @@ const showCalendarDrawer = shallowRef(false);
 const showSettingsModal = shallowRef(false);
 const showLocationModal = shallowRef(false);
 const showQiblaModal = shallowRef(false);
+const route = useRoute();
+
+// The dialogs and explore mode are not part of first paint: each mounts the first time it is
+// opened (as its own chunk) and stays mounted, so closing still animates. ?sky=1 on a cold load
+// counts as opened. None of them does anything while closed (SettingsModal refreshes the account
+// when it opens, even if opening is what mounted it).
+const showSky = computed(() => route.query.sky === "1");
+const latch = (open: () => boolean) => {
+  const mounted = shallowRef(open());
+  watch(open, (v) => v && (mounted.value = true));
+  return mounted;
+};
+const mountedCalendar = latch(() => showCalendarDrawer.value);
+const mountedSettings = latch(() => showSettingsModal.value);
+const mountedLocation = latch(() => showLocationModal.value);
+const mountedQibla = latch(() => showQiblaModal.value);
+const mountedSky = latch(() => showSky.value);
 
 // Today's times, notifications, tray and widget sync run at app level (see
 // usePrayerRuntime); this page reads that state and lays it out.
@@ -255,7 +273,7 @@ function openLocation() {
   showLocationModal.value = true;
 }
 
-const { getNow } = useMockTime();
+const { getNow, loadOffset } = useMockTime();
 
 // --- Celestial redesign ---
 useHead({ htmlAttrs: { class: "dark" } });
@@ -299,6 +317,17 @@ watch(
 );
 
 onMounted(() => {
+  void loadOffset(); // dev builds on Android keep the mocked clock across launches
+  // Download the dialogs' code once the page is idle, so the first open doesn't wait on it.
+  const prefetch = () => {
+    void import("@/components/prayer/CalendarDrawer.vue");
+    void import("@/components/prayer/SettingsModal.vue");
+    void import("@/components/prayer/LocationModal.vue");
+    void import("@/components/prayer/QiblaCompass.vue");
+    void import("@/components/sky/Explore.vue");
+  };
+  if ("requestIdleCallback" in window) requestIdleCallback(prefetch, { timeout: 5000 });
+  else setTimeout(prefetch, 3000);
   // Pray Together call alerts: starts only if already signed in (on the apps this
   // also restores the saved session) — never prompts sign-in from here.
   void callAlerts.start();

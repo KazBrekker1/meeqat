@@ -141,13 +141,8 @@ export function usePrayerService(options: {
 
   onMounted(async () => {
     if (isAndroid) {
-      console.log("[PrayerService] Android platform detected");
-
       // If we have timings, update widgets immediately
-      if (timingsList.value.length > 0) {
-        console.log("[PrayerService] Updating widgets on mount with existing timings");
-        await update();
-      }
+      if (timingsList.value.length > 0) await update();
     }
   });
 
@@ -251,8 +246,6 @@ export function usePrayerService(options: {
         }),
         upcomingDays,
       });
-
-      console.log("[PrayerService] Widget data updated");
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error("[PrayerService] Failed to update widget data:", message);

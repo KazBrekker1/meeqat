@@ -6,16 +6,6 @@ export interface CountryOption {
   timezone: string; // Primary timezone for the country
 }
 
-// Region display names
-export const REGION_LABELS: Record<CountryOption['region'], string> = {
-  gulf: 'Gulf',
-  levant: 'Levant & Egypt',
-  maghreb: 'Maghreb',
-  europe: 'Europe',
-  americas: 'Americas',
-  asia: 'Asia',
-};
-
 // Minimal set; expand as needed
 export const COUNTRY_OPTIONS: CountryOption[] = [
   // Gulf

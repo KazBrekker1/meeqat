@@ -4,7 +4,7 @@
     <span>Meeqat v{{ appVersion }}</span>
     <NuxtLink to="/privacy" class="hover:text-white/60">Privacy</NuxtLink>
     <button
-      v-if="isUpdateAvailable"
+      v-if="hasUpdate"
       type="button"
       class="inline-flex items-center gap-1 rounded-full bg-primary/15 px-2 py-0.5 text-primary hover:bg-primary/25 transition-colors"
       @click="showUpdateModal = true"
@@ -29,7 +29,7 @@ const appVersion = useRuntimeConfig().public.version;
 // In-app updater: checks quietly on launch and every few hours; surfaces a pill in the footer.
 const {
   status: updateStatus,
-  isUpdateAvailable,
+  hasUpdate,
   latestVersion,
   downloadProgress,
   progressKnown,
@@ -54,7 +54,7 @@ onMounted(() => {
 
 // Open the update dialog by itself once per release. The footer pill stays as the
 // reminder if the user picks "Later" — re-checks never re-open it.
-watch(isUpdateAvailable, (available) => {
+watch(hasUpdate, (available) => {
   if (available && latestVersion.value && shouldPromptFor(latestVersion.value)) {
     showUpdateModal.value = true;
   }

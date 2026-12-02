@@ -40,7 +40,7 @@ async function onClearCache() {
       title: "Cache Cleared",
       description: "All cached prayer times have been removed.",
       color: "success",
-      icon: "heroicons:check-circle-20-solid",
+      icon: "lucide:circle-check",
     });
   }
 }

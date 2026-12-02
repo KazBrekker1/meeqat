@@ -15,6 +15,7 @@ import {
 import { parsePrayerTimingsResponse } from "@/utils/schemas";
 import { getCityCoordinates } from "@/constants/cities";
 import { MAIN_PRAYER_KEYS } from "@/constants/prayers";
+import { createLatest } from "@/utils/async";
 
 /** A single prayer for scheduling: key, label, and minutes-after-midnight. */
 export type UpcomingPrayer = { key: string; label: string; minutes: number };
@@ -78,22 +79,29 @@ export function usePrayerFetch() {
   const cache = usePrayerCache();
   const { getNow } = useMockTime();
 
-  // --- Current fetch context (for background refresh) ---
-  let currentOptionsKey: string | null = null;
-  let currentTargetDateKey: string | null = null;
-  let currentFetchParams: FetchParams | null = null;
-  // Every fetch for today takes the next number; a response is applied only while
-  // its number is still the latest, so a slow answer for the previous city (or
-  // method) can never overwrite the current one.
-  let requestSeq = 0;
-  // The request whose background refresh is in flight (0: none).
-  let refreshingSeq = 0;
-  // Cached data is being shown past its freshness window and still needs a refresh.
-  let needsRefresh = false;
-  // Same idea for the date picked in the calendar.
-  let selectedSeq = 0;
-  // Place/method + date the selected-day state currently holds.
-  let selectedShownFor: string | null = null;
+  // --- Today: the current fetch context (for background refresh) ---
+  // Every fetch for today takes the next token; a response is applied only while its token is
+  // still the latest, so a slow answer for the previous city (or method) can never overwrite
+  // the current one.
+  const requests = createLatest();
+  const today: {
+    /** The latest request's token. */
+    token: number;
+    optionsKey: string | null;
+    dateKey: string | null;
+    params: FetchParams | null;
+    /** Cached data is being shown past its freshness window and still needs a refresh. */
+    needsRefresh: boolean;
+    /** The request whose background refresh is in flight (0: none). */
+    refreshing: number;
+  } = { token: 0, optionsKey: null, dateKey: null, params: null, needsRefresh: false, refreshing: 0 };
+
+  // --- The date picked in the calendar: same idea, its own state ---
+  const picks = createLatest();
+  const picked: {
+    /** Place/method + date the selected-day state currently holds. */
+    shownFor: string | null;
+  } = { shownFor: null };
 
   function dateFromKey(dateKey: string): Date {
     const parsed = parseYyyyMmDd(dateKey);
@@ -156,7 +164,7 @@ export function usePrayerFetch() {
       optionsKey,
       dateFromKey(targetDateKey),
     );
-    if (!wrote || seq !== requestSeq) return;
+    if (!wrote || !requests.isCurrent(seq)) return;
     await cache.removeOtherLocations(optionsKey);
     state.cacheVersion.value++;
   }
@@ -173,20 +181,20 @@ export function usePrayerFetch() {
         params,
         optionsKey,
         targetDateKey,
-        () => seq === requestSeq,
+        () => requests.isCurrent(seq),
       );
-      if (seq !== requestSeq) return; // superseded while in flight
+      if (!requests.isCurrent(seq)) return; // superseded while in flight
 
       // Update UI state
       showToday(day);
       state.isStale.value = false;
       state.fetchError.value = null;
-      needsRefresh = false;
+      today.needsRefresh = false;
       state.cacheVersion.value++;
 
       void prefetchUpcoming(params, optionsKey, targetDateKey, seq);
     } catch (err) {
-      if (seq !== requestSeq) return;
+      if (!requests.isCurrent(seq)) return;
       if (silent) {
         // Keep showing the cached times, but stop saying "Refreshing…"; the next
         // reconnect or day change tries again (needsRefresh stays set).
@@ -200,35 +208,28 @@ export function usePrayerFetch() {
 
   // --- Background refresh ---
   async function refreshInBackground(): Promise<void> {
-    if (!currentFetchParams || !currentOptionsKey || !currentTargetDateKey)
-      return;
-    if (!needsRefresh) return;
-    const seq = requestSeq;
+    const { params, optionsKey, dateKey, token: seq } = today;
+    if (!params || !optionsKey || !dateKey) return;
+    if (!today.needsRefresh) return;
     // Only skip when a refresh for this same request is already running; one for
     // a previous place is superseded and must not block this one.
-    if (refreshingSeq === seq) return;
+    if (today.refreshing === seq) return;
     if (state.isOffline.value) return;
 
-    refreshingSeq = seq;
+    today.refreshing = seq;
     state.isStale.value = true;
-    await doFreshFetch(
-      currentFetchParams,
-      currentOptionsKey,
-      currentTargetDateKey,
-      true,
-      seq,
-    ).finally(() => {
-      if (refreshingSeq === seq) refreshingSeq = 0;
+    await doFreshFetch(params, optionsKey, dateKey, true, seq).finally(() => {
+      if (today.refreshing === seq) today.refreshing = 0;
     });
   }
 
   // --- SWR: check cache, serve stale, refresh in background ---
   async function fetchWithSWR(fetchParams: FetchParams): Promise<void> {
-    const seq = ++requestSeq;
+    const seq = (today.token = requests.next());
     state.isFetching.value = true;
     state.fetchError.value = null;
     state.isStale.value = false;
-    needsRefresh = false;
+    today.needsRefresh = false;
 
     try {
       const targetDateKey = getDateKey(getNow());
@@ -236,24 +237,24 @@ export function usePrayerFetch() {
       const optionsKey = buildOptionsKey(fetchParams);
       // Another place/method, or a new day: the upcoming days are different ones.
       const windowChanged =
-        optionsKey !== currentOptionsKey ||
-        targetDateKey !== currentTargetDateKey;
+        optionsKey !== today.optionsKey ||
+        targetDateKey !== today.dateKey;
 
       // Store context for background refresh
-      currentOptionsKey = optionsKey;
-      currentTargetDateKey = targetDateKey;
-      currentFetchParams = fetchParams;
+      today.optionsKey = optionsKey;
+      today.dateKey = targetDateKey;
+      today.params = fetchParams;
 
       // Step 1: Check cache
       const cached = await cache.getCachedDay(optionsKey, targetDateKey);
-      if (seq !== requestSeq) return;
+      if (!requests.isCurrent(seq)) return;
 
       if (cached) {
         showToday(cached);
         if (windowChanged) state.cacheVersion.value++;
 
         if (cache.isCacheStale(cached)) {
-          needsRefresh = true;
+          today.needsRefresh = true;
           state.isStale.value = true;
           if (!state.isOffline.value) void refreshInBackground();
           return;
@@ -275,13 +276,13 @@ export function usePrayerFetch() {
 
       await doFreshFetch(fetchParams, optionsKey, targetDateKey, false, seq);
     } catch (err) {
-      if (seq !== requestSeq) return;
+      if (!requests.isCurrent(seq)) return;
       const message = err instanceof Error ? err.message : "Unknown error";
       state.fetchError.value = message;
       state.timings.value = null;
     } finally {
       // A newer request owns the loading flag now.
-      if (seq === requestSeq) state.isFetching.value = false;
+      if (requests.isCurrent(seq)) state.isFetching.value = false;
     }
   }
 
@@ -364,32 +365,27 @@ export function usePrayerFetch() {
    * `selectedDay` and never touch today's state. Pass null (or today) to clear.
    */
   async function fetchSelectedDay(dateKey: string | null): Promise<void> {
-    const seq = ++selectedSeq;
+    const seq = picks.next();
     const params = paramsForChosenPlace();
     if (!dateKey || !params || dateKey === getDateKey(getNow())) {
       state.selectedDay.value = null;
-      selectedShownFor = null;
+      picked.shownFor = null;
       return;
     }
     const optionsKey = buildOptionsKey(params);
     // Never show another date's (or place's) times under this date.
-    if (selectedShownFor !== `${optionsKey}|${dateKey}`) {
+    if (picked.shownFor !== `${optionsKey}|${dateKey}`) {
       state.selectedDay.value = null;
-      selectedShownFor = `${optionsKey}|${dateKey}`;
+      picked.shownFor = `${optionsKey}|${dateKey}`;
     }
     try {
       let day = await cache.getCachedDay(optionsKey, dateKey);
       if (!day && !state.isOffline.value)
-        day = await fetchDay(
-          params,
-          optionsKey,
-          dateKey,
-          () => seq === selectedSeq,
-        );
-      if (seq !== selectedSeq) return;
+        day = await fetchDay(params, optionsKey, dateKey, () => picks.isCurrent(seq));
+      if (!picks.isCurrent(seq)) return;
       state.selectedDay.value = day ? { dateKey, timings: day.timings } : null;
     } catch {
-      if (seq === selectedSeq) state.selectedDay.value = null;
+      if (picks.isCurrent(seq)) state.selectedDay.value = null;
     }
   }
 
@@ -405,12 +401,12 @@ export function usePrayerFetch() {
     prayerTime: number;
     label: string;
   } | null> {
-    if (!currentOptionsKey) return null;
+    if (!today.optionsKey) return null;
     try {
       const now = getNow();
       const tomorrow = new Date(now);
       tomorrow.setDate(now.getDate() + 1);
-      const cached = await cache.getCachedDay(currentOptionsKey, getDateKey(tomorrow));
+      const cached = await cache.getCachedDay(today.optionsKey, getDateKey(tomorrow));
       const fajrRaw = cached?.timings?.Fajr;
       if (!fajrRaw) return null;
       const minutes = parseTimeToMinutes(String(fajrRaw));
@@ -438,10 +434,10 @@ export function usePrayerFetch() {
     days: number,
     wanted: readonly { key: string; label: string }[] = MAIN_PRAYERS,
   ): Promise<UpcomingDay[]> {
-    if (!currentOptionsKey) return [];
+    if (!today.optionsKey) return [];
     const now = getNow();
     // One read of the cached map for the whole window.
-    const cached = await cache.getCacheForOptions(currentOptionsKey);
+    const cached = await cache.getCacheForOptions(today.optionsKey);
     const result: UpcomingDay[] = [];
     for (let i = 0; i < days; i++) {
       const date = new Date(

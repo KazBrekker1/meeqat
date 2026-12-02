@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getPlatform } from "@/utils/platform";
 import { cue } from "@/utils/sounds";
+import { createLatest } from "@/utils/async";
 import type { NativeActiveCall } from "@/utils/togetherNative";
 import type { CallsResponse, ParticipantsResponse, RoomsResponse, UsersResponse } from "@/types/together";
 
@@ -54,9 +55,9 @@ export function useActiveCalls() {
   }
 
   // --- Web / Android: topics on the shared PocketBase realtime connection ---
-  let generation = 0;
+  const fetches = createLatest();
   async function refreshWeb(): Promise<void> {
-    const gen = ++generation;
+    const gen = fetches.next();
     try {
       const client = pb();
       const found = await client.collection("calls").getFullList<WebCall>({
@@ -71,7 +72,7 @@ export function useActiveCalls() {
             sort: "created",
           })
         : [];
-      if (gen !== generation) return;
+      if (!fetches.isCurrent(gen)) return;
       calls.value = found.map((c) => {
         const going = people.filter((p) => p.call === c.id);
         const names = going.map((p) => p.expand?.user?.name);
@@ -122,7 +123,7 @@ export function useActiveCalls() {
     async (on) => {
       stopLive?.();
       stopLive = null;
-      generation++;
+      fetches.invalidate();
       if (!on) {
         calls.value = [];
         startRoomId.value = null;

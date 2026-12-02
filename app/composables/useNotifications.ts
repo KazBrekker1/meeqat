@@ -16,6 +16,7 @@ import {
 } from "@tauri-apps/plugin-notification";
 import { invoke } from "@tauri-apps/api/core";
 import { getPlatform } from "@/utils/platform";
+import { createCoalescedRunner } from "@/utils/async";
 
 /**
  * Desktop can't schedule through the notification plugin: it ignores `schedule`
@@ -120,9 +121,7 @@ export function useNotifications(options?: UseNotificationsOptions) {
   const permissionGranted = ref(false);
   const isRunning = ref(false);
   let lastScheduledDateKey = "";
-  let isInitialLoad = true; // Track if we're in initial load phase
-  let isScheduling = false; // Prevent concurrent scheduling
-  let rescheduleQueued = false; // A request arrived mid-run: run once more after it
+  let settingsReady = false; // the saved settings have been read (until then, changes are the load itself)
   let started = false; // startPrayerNotifications() was called
 
   if (!options?.timingsList) {
@@ -145,7 +144,7 @@ export function useNotifications(options?: UseNotificationsOptions) {
     } catch (e) {
       console.warn("[useNotifications] Failed to load settings:", e);
     } finally {
-      isInitialLoad = false;
+      settingsReady = true;
     }
   }
 
@@ -161,7 +160,7 @@ export function useNotifications(options?: UseNotificationsOptions) {
 
   // Watch settings changes and reschedule (skip during initial load)
   watch(settings, () => {
-    if (isInitialLoad) return; // Don't reschedule during initial settings load
+    if (!settingsReady) return; // Don't reschedule during initial settings load
     void saveNotificationSettings();
     if (started) {
       void schedulePrayerNotifications(true); // settings changed → relay window
@@ -289,85 +288,66 @@ export function useNotifications(options?: UseNotificationsOptions) {
     return getPlatform() === "ios" ? out.slice(0, MAX_PENDING_IOS) : out;
   }
 
-  /**
-   * Schedule a rolling multi-day window of prayer notifications via the native
-   * Schedule API, so they fire even when the app is backgrounded or killed.
-   * Pass `force` to refill the window regardless of the same-day guard (used on
-   * resume and when timings/settings change).
-   */
-  async function schedulePrayerNotifications(force = false): Promise<void> {
-    // The flag is set before the first await, so two calls can never both get
-    // through. A call that arrives mid-run isn't dropped: the run repeats once
-    // when it finishes, with whatever the times/settings are by then.
-    if (isScheduling) {
-      rescheduleQueued = true;
+  /** Cancels every notification the OS still holds; a no-op where `pending()` isn't supported. */
+  async function cancelPendingNative(): Promise<void> {
+    try {
+      const pendingNotifications = await pending();
+      if (pendingNotifications.length > 0) {
+        await cancel(pendingNotifications.map((n) => n.id));
+      }
+    } catch {
+      // platforms without pending()
+    }
+  }
+
+  /** One pass: clear the window, build it from the cached days and hand it to the OS (or Rust). */
+  async function scheduleOnce(force: boolean): Promise<void> {
+    // Browsers can't schedule: `schedule` is ignored there and the whole window
+    // would be shown at once.
+    if (getPlatform() === "web") return;
+
+    // Never schedule from the defaults while the saved settings are still loading.
+    await settingsLoaded;
+
+    if (!settings.value.enabled) {
+      // Turning reminders off must also clear the ones already scheduled.
+      await cancelScheduled();
       return;
     }
-    isScheduling = true;
-    try {
-      // Browsers can't schedule: `schedule` is ignored there and the whole window
-      // would be shown at once.
-      if (getPlatform() === "web") return;
 
-      // Never schedule from the defaults while the saved settings are still loading.
-      await settingsLoaded;
+    if (!(await ensurePermission())) return;
 
-      if (!settings.value.enabled) {
-        // Turning reminders off must also clear the ones already scheduled.
-        await cancelScheduled();
-        return;
-      }
+    const now = new Date();
+    const dateKey = getDateKey(now);
+    if (!force && dateKey === lastScheduledDateKey) return;
 
-      const ok = await ensurePermission();
-      if (!ok) return;
+    await ensureNotificationChannels();
 
-      const now = new Date();
-      const dateKey = getDateKey(now);
+    const desktop = usesRustScheduler();
+    // Clear the existing window before re-laying it (desktop: replaced wholesale below).
+    if (!desktop) await cancelPendingNative();
 
-      if (!force && dateKey === lastScheduledDateKey) {
-        console.log("[useNotifications] Already scheduled for today, skipping");
-        return;
-      }
+    const scheduled = await buildScheduledNotifications(now);
+    if (!scheduled.length) {
+      // Nothing to schedule yet (e.g. cache not populated). Leave the guard
+      // unset so the next change/resume retries.
+      isRunning.value = true;
+      return;
+    }
 
-      await ensureNotificationChannels();
-
-      const desktop = usesRustScheduler();
-
-      // Clear the existing window before re-laying it (desktop: replaced wholesale below).
-      if (!desktop) {
-        try {
-          const pendingNotifications = await pending();
-          if (pendingNotifications.length > 0) {
-            await cancel(pendingNotifications.map((n) => n.id));
-          }
-        } catch {
-          // ignore on platforms without pending()
-        }
-      }
-
-      const scheduled = await buildScheduledNotifications(now);
-      if (!scheduled.length) {
-        // Nothing to schedule yet (e.g. cache not populated). Leave the guard
-        // unset so the next change/resume retries.
-        isRunning.value = true;
-        return;
-      }
-
-      if (desktop) {
-        await invoke("schedule_notifications", {
-          items: scheduled.map((n) => ({
-            atMs: n.time.getTime(),
-            title: n.title,
-            body: n.body,
-            silent: settings.value.silent,
-          })),
-        });
-      }
-
+    if (desktop) {
+      await invoke("schedule_notifications", {
+        items: scheduled.map((n) => ({
+          atMs: n.time.getTime(),
+          title: n.title,
+          body: n.body,
+          silent: settings.value.silent,
+        })),
+      });
+    } else {
       const channelId = deliveryChannel();
       const sound = deliverySound();
-
-      if (!desktop) scheduled.forEach((n, i) => {
+      scheduled.forEach((n, i) => {
         try {
           sendNotification({
             id: i + 1, // unique within this batch (all prior pending cleared)
@@ -382,37 +362,36 @@ export function useNotifications(options?: UseNotificationsOptions) {
           // ignore scheduling errors
         }
       });
-
-      console.log(
-        `[useNotifications] Scheduled ${scheduled.length} notifications across up to ${MAX_HORIZON_DAYS} days`,
-      );
-      lastScheduledDateKey = dateKey;
-      isRunning.value = true;
-    } finally {
-      isScheduling = false;
-      if (rescheduleQueued) {
-        rescheduleQueued = false;
-        void schedulePrayerNotifications(true);
-      }
     }
+
+    lastScheduledDateKey = dateKey;
+    isRunning.value = true;
+  }
+
+  // One scheduling pass at a time. A request that arrives mid-run isn't dropped: the pass repeats
+  // once when it finishes, forced, with whatever the times/settings are by then.
+  let forceNext = false;
+  const scheduler = createCoalescedRunner(async () => {
+    const force = forceNext;
+    forceNext = false;
+    await scheduleOnce(force);
+  });
+
+  /**
+   * Schedule a rolling multi-day window of prayer notifications via the native
+   * Schedule API, so they fire even when the app is backgrounded or killed.
+   * Pass `force` to refill the window regardless of the same-day guard (used on
+   * resume and when timings/settings change).
+   */
+  function schedulePrayerNotifications(force = false): Promise<void> {
+    if (force || scheduler.busy) forceNext = true;
+    return scheduler.run();
   }
 
   async function startPrayerNotifications(): Promise<void> {
     started = true;
     // First, cancel any stale notifications from previous sessions
-    if (usesRustScheduler()) {
-      void schedulePrayerNotifications();
-      return;
-    }
-    try {
-      const pendingNotifications = await pending();
-      if (pendingNotifications.length > 0) {
-        console.log(`[useNotifications] Clearing ${pendingNotifications.length} stale notifications on startup`);
-        await cancel(pendingNotifications.map((n) => n.id));
-      }
-    } catch {
-      // ignore errors on platforms that don't support pending()
-    }
+    if (!usesRustScheduler()) await cancelPendingNative();
     void schedulePrayerNotifications();
   }
 
@@ -429,17 +408,8 @@ export function useNotifications(options?: UseNotificationsOptions) {
       } catch {
         // ignore
       }
-      lastScheduledDateKey = "";
-      isRunning.value = false;
-      return;
-    }
-    try {
-      const pendingNotifications = await pending();
-      if (pendingNotifications.length > 0) {
-        await cancel(pendingNotifications.map((n) => n.id));
-      }
-    } catch {
-      // ignore errors
+    } else {
+      await cancelPendingNative();
     }
     lastScheduledDateKey = "";
     isRunning.value = false;
@@ -457,7 +427,6 @@ export function useNotifications(options?: UseNotificationsOptions) {
   });
   watch(scheduleKey, (key) => {
     if (!started || !key) return;
-    console.log("[useNotifications] Timings changed, rescheduling");
     void schedulePrayerNotifications(true);
   });
 
@@ -466,7 +435,7 @@ export function useNotifications(options?: UseNotificationsOptions) {
   // scheduled yet. Cancel + reschedule is idempotent and cheap.
   const documentVisibility = useDocumentVisibility();
   watch(documentVisibility, (v) => {
-    if (v === "visible" && started && settings.value.enabled && !isInitialLoad) {
+    if (v === "visible" && started && settings.value.enabled && settingsReady) {
       void schedulePrayerNotifications(true);
     }
   });

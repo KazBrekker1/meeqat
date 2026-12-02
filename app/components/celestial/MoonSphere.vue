@@ -27,6 +27,7 @@ import { moonView, moonGlow, type MoonMap, type MoonView } from "@/utils/moon/sp
 import { renderStyle, STYLE_GLOW, type GreyChain, type MoonStyle } from "@/utils/moon/styles";
 import { loadStyleMap } from "@/utils/moon/map";
 import { moonStyle } from "@/utils/moonStyle";
+import { createLatest } from "@/utils/async";
 
 const props = withDefaults(
   defineProps<{
@@ -63,8 +64,13 @@ const label = computed(() =>
 /** The map the current style paints from, and that style (a new style keeps the old picture until its map loads). */
 let map: MoonMap | GreyChain | null = null;
 let mapStyle: MoonStyle | null = null;
-let loadToken = 0;
+const mapLoads = createLatest();
+let mapLoaded = false; // first load started (before mount the first load picks the style up)
 let scratch: HTMLCanvasElement | null = null;
+/** The pixel buffer, reused while the size holds; renderStyle clears it on every draw. */
+let img: ImageData | null = null;
+/** What is on the canvas now; a draw for the same key would paint the same picture. */
+let drawnKey = "";
 let disposed = false;
 
 /**
@@ -81,9 +87,14 @@ function draw(): void {
   const cv = canvas.value;
   if (!cv || !map || disposed) return;
   const t0 = performance.now();
-  const v = currentView(getNow());
+  const now = getNow();
+  // The Moon moves in whole minutes (like the sky behind it); the same minute, place, style and size is the same picture.
+  const minute = Math.floor(now.getTime() / 60_000);
   const dpr = window.devicePixelRatio || 1;
   const W = Math.max(1, Math.round(props.size * dpr));
+  const key = `${minute}|${props.lat}|${props.lng}|${mapStyle}|${W}|${props.disc}|${props.glow}`;
+  if (key === drawnKey && ready.value) return;
+  const v = currentView(new Date(minute * 60_000));
   const ctx = cv.getContext("2d");
   scratch ??= document.createElement("canvas");
   const sctx = scratch.getContext("2d");
@@ -93,7 +104,7 @@ function draw(): void {
   if (scratch.width !== W || scratch.height !== W) scratch.width = scratch.height = W;
 
   const params = { subLon: v.libLon, subLat: v.libLat, poleAngle: v.poleAngle, phaseAngle: v.phaseAngle, limbAngle: v.limbAngle, disc: props.disc };
-  const img = sctx.createImageData(W, W);
+  if (!img || img.width !== W) img = sctx.createImageData(W, W);
   const st = mapStyle!;
   renderStyle(st, img, map, params);
   sctx.putImageData(img, 0, 0);
@@ -109,6 +120,7 @@ function draw(): void {
   ctx.drawImage(scratch, 0, 0);
   view.value = v;
   ready.value = true;
+  drawnKey = key;
   if (import.meta.dev) console.debug(`[moon] ${st} ${W}×${W}px ${(performance.now() - t0).toFixed(1)} ms`);
 }
 
@@ -117,6 +129,7 @@ function safeDraw(): void {
     draw();
   } catch (err) {
     ready.value = false; // keep the SVG
+    drawnKey = "";
     console.warn("[moon] render failed", err);
   }
 }
@@ -143,10 +156,11 @@ const onResize = () => {
 
 /** Loads the map the current style needs (shared, decoded once per page), then draws. */
 function loadAndDraw(): void {
-  const want = style.value, token = ++loadToken;
+  const want = style.value, token = mapLoads.next();
+  mapLoaded = true;
   loadStyleMap(want)
     .then((m) => {
-      if (disposed || token !== loadToken) return;
+      if (disposed || !mapLoads.isCurrent(token)) return;
       map = m;
       mapStyle = want;
       safeDraw();
@@ -175,6 +189,6 @@ onBeforeUnmount(() => {
 watch(() => [props.lat, props.lng, props.size, props.disc, props.glow, getOffset()], safeDraw);
 // …and for a new style (all instances follow the shared preference at once).
 watch(style, () => {
-  if (loadToken > 0) loadAndDraw(); // before mount the first load picks the style up
+  if (mapLoaded) loadAndDraw(); // before mount the first load picks the style up
 });
 </script>

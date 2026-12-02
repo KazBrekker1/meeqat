@@ -3,6 +3,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { getPlatform } from "@/utils/platform";
 import { cue } from "@/utils/sounds";
+import type { SimHost, SimScenario } from "@/utils/updateSim";
 
 const REPO = "KazBrekker1/meeqat";
 const LATEST_RELEASE_API = `https://api.github.com/repos/${REPO}/releases/latest`;
@@ -54,8 +55,70 @@ const errorMessage = ref<string | null>(null);
 const errorKind = ref<UpdateErrorKind | null>(null);
 const lastCheckedAt = ref<number | null>(null);
 
-// Desktop: hold the resolved Update handle between check and install.
-let pendingUpdate: Update | null = null;
+/** What to install, by platform: desktop holds the resolved Update handle, Android the APK's URL. */
+type Pending = { update?: Update; apkUrl?: string };
+let pending: Pending = {};
+
+// ── State transitions ──────────────────────────────────────────────────────
+// Every status change goes through one of these, so what belongs to a status is set and what
+// doesn't is cleared in the same step: no error text outliving its error, no install handle or
+// version left over from an update that is gone.
+function clearError() {
+  errorMessage.value = null;
+  errorKind.value = null;
+}
+function resetProgress() {
+  downloadedBytes.value = 0;
+  totalBytes.value = null;
+}
+function clearUpdate() {
+  latestVersion.value = null;
+  releaseNotes.value = null;
+  pending = {};
+  resetProgress();
+}
+function setChecking() {
+  clearError();
+  status.value = "checking";
+}
+function setUpToDate() {
+  clearUpdate();
+  clearError();
+  status.value = "uptodate";
+}
+function setAvailable(version: string, notes: string | null, handle: Pending) {
+  clearError();
+  resetProgress();
+  latestVersion.value = version;
+  releaseNotes.value = notes;
+  pending = handle;
+  status.value = "available";
+}
+function setDownloading() {
+  clearError();
+  resetProgress();
+  status.value = "downloading";
+}
+function setProgress(downloaded: number, total: number | null) {
+  downloadedBytes.value = downloaded;
+  totalBytes.value = total;
+}
+function setInstalling() {
+  clearError();
+  status.value = "installing";
+}
+function setReady() {
+  clearError();
+  status.value = "ready";
+}
+/** A failed step. A failed check leaves nothing to install; a failed download keeps the update for a retry. */
+function setError(kind: UpdateErrorKind, message: string) {
+  if (kind === "check") clearUpdate();
+  errorKind.value = kind;
+  errorMessage.value = message;
+  status.value = "error";
+}
+
 /**
  * Release notes as plain text for the update dialog. Android reads the GitHub release
  * body (markdown, with install instructions after the notes); desktop reads the notes
@@ -74,12 +137,9 @@ export function formatReleaseNotes(body: string | null | undefined): string | nu
   return text || null;
 }
 
-// Android: the APK asset URL to install.
-let pendingApkUrl: string | null = null;
-
 const updatePlatform = computed<UpdatePlatform>(() => {
-  if (simScenario()) return simScenario() === "android" || simScenario() === "permission" ? "android" : "desktop";
-  return getPlatform();
+  const sim = simScenario();
+  return sim ? (sim === "android" || sim === "permission" ? "android" : "desktop") : getPlatform();
 });
 
 /** An update exists and hasn't been installed yet (includes a failed install, for retry). */
@@ -89,7 +149,6 @@ const hasUpdate = computed(
     (["available", "downloading", "installing", "ready"].includes(status.value) ||
       (status.value === "error" && errorKind.value !== "check"))
 );
-const isUpdateAvailable = hasUpdate;
 const isBusy = computed(() =>
   ["checking", "downloading", "installing"].includes(status.value)
 );
@@ -147,9 +206,7 @@ function describeError(e: unknown, kind: UpdateErrorKind): { kind: UpdateErrorKi
 
 function fail(e: unknown, kind: UpdateErrorKind) {
   const d = describeError(e, kind);
-  errorKind.value = d.kind;
-  errorMessage.value = d.message;
-  status.value = "error";
+  setError(d.kind, d.message);
   console.error(`[update] ${kind} failed`, e);
 }
 
@@ -167,37 +224,22 @@ async function checkAndroid(): Promise<void> {
   };
 
   const tag = data.tag_name;
-  if (!isNewer(tag, currentVersion)) {
-    status.value = "uptodate";
-    return;
-  }
+  if (!isNewer(tag, currentVersion)) return setUpToDate();
 
   // Prefer a universal/arm64 release APK; fall back to any .apk.
   const apk =
     data.assets.find((a) => /\.apk$/i.test(a.name) && !/unsigned/i.test(a.name)) ??
     data.assets.find((a) => /\.apk$/i.test(a.name));
-  if (!apk) {
-    // Release published but the APK isn't attached yet (CI still uploading) — not an error.
-    status.value = "uptodate";
-    return;
-  }
+  // Release published but the APK isn't attached yet (CI still uploading) — not an error.
+  if (!apk) return setUpToDate();
 
-  pendingApkUrl = apk.browser_download_url;
-  latestVersion.value = normalizeVersion(tag);
-  releaseNotes.value = formatReleaseNotes(data.body);
-  status.value = "available";
+  setAvailable(normalizeVersion(tag), formatReleaseNotes(data.body), { apkUrl: apk.browser_download_url });
 }
 
 async function checkDesktop(): Promise<void> {
   const update = await check({ timeout: 15_000 });
-  if (!update) {
-    status.value = "uptodate";
-    return;
-  }
-  pendingUpdate = update;
-  latestVersion.value = update.version;
-  releaseNotes.value = formatReleaseNotes(update.body);
-  status.value = "available";
+  if (!update) return setUpToDate();
+  setAvailable(update.version, formatReleaseNotes(update.body), { update });
 }
 
 /**
@@ -213,28 +255,24 @@ async function checkForUpdate({ silent = false }: { silent?: boolean } = {}): Pr
   if (isBusy.value || status.value === "ready" || (silent && hasUpdate.value)) return;
   if (updatePlatform.value === "ios") return; // App Store only — nothing to offer in-app
 
-  const before = status.value;
-  status.value = "checking";
-  errorMessage.value = null;
-  errorKind.value = null;
+  const before = { status: status.value, kind: errorKind.value, message: errorMessage.value };
+  setChecking();
   try {
-    if (sim) await simCheck(sim);
+    if (import.meta.dev && sim) await (await import("@/utils/updateSim")).simCheck(sim, simHost);
     else if (updatePlatform.value === "android") await checkAndroid();
     else await checkDesktop();
     lastCheckedAt.value = Date.now();
   } catch (e) {
     if (silent) {
-      status.value = before === "checking" ? "idle" : before;
+      // Back to exactly what was showing before the check started.
+      status.value = before.status === "checking" ? "idle" : before.status;
+      errorKind.value = before.kind;
+      errorMessage.value = before.message;
       console.warn("[update] background check failed", e);
     } else {
       fail(e, "check");
     }
   }
-}
-
-function resetProgress() {
-  downloadedBytes.value = 0;
-  totalBytes.value = null;
 }
 
 /**
@@ -246,25 +284,19 @@ function resetProgress() {
 async function downloadAndInstall(): Promise<void> {
   const sim = simScenario();
   if ((!sim && getPlatform() === "web") || isBusy.value) return;
-  errorMessage.value = null;
-  errorKind.value = null;
 
-  if (sim) return simInstall(sim);
+  if (import.meta.dev && sim) return (await import("@/utils/updateSim")).simInstall(sim, simHost);
 
   if (updatePlatform.value === "android") {
     try {
-      if (!pendingApkUrl) throw new Error("No update to install. Check for updates again.");
-      status.value = "downloading";
-      resetProgress();
+      if (!pending.apkUrl) throw new Error("No update to install. Check for updates again.");
+      setDownloading();
       const onProgress = new Channel<{ downloaded: number; total: number }>();
-      onProgress.onmessage = ({ downloaded, total }) => {
-        downloadedBytes.value = downloaded;
-        totalBytes.value = total > 0 ? total : null;
-      };
-      await invoke("plugin:prayer-service|install_apk", { url: pendingApkUrl, onProgress });
+      onProgress.onmessage = ({ downloaded, total }) => setProgress(downloaded, total > 0 ? total : null);
+      await invoke("plugin:prayer-service|install_apk", { url: pending.apkUrl, onProgress });
       // The system dialog is up. If the user backs out, "ready" keeps an Install
       // button that reopens it from the already-downloaded file.
-      status.value = "ready";
+      setReady();
       cue("updateReady");
     } catch (e) {
       fail(e, "download");
@@ -273,20 +305,19 @@ async function downloadAndInstall(): Promise<void> {
   }
 
   try {
-    if (!pendingUpdate) throw new Error("No update to install. Check for updates again.");
-    status.value = "downloading";
-    resetProgress();
-    await pendingUpdate.downloadAndInstall((event) => {
+    if (!pending.update) throw new Error("No update to install. Check for updates again.");
+    setDownloading();
+    await pending.update.downloadAndInstall((event) => {
       switch (event.event) {
         case "Started":
-          totalBytes.value = event.data.contentLength || null;
+          setProgress(0, event.data.contentLength || null);
           break;
         case "Progress":
-          downloadedBytes.value += event.data.chunkLength;
+          setProgress(downloadedBytes.value + event.data.chunkLength, totalBytes.value);
           break;
         case "Finished":
-          if (totalBytes.value) downloadedBytes.value = totalBytes.value;
-          status.value = "installing";
+          if (totalBytes.value) setProgress(totalBytes.value, totalBytes.value);
+          setInstalling();
           break;
       }
     });
@@ -297,15 +328,13 @@ async function downloadAndInstall(): Promise<void> {
 
   // Installed. A very fast download can reach here in well under a frame, so hold
   // the "installing / restarting" state briefly so the user sees it happen.
-  status.value = "installing";
+  setInstalling();
   await new Promise((resolve) => setTimeout(resolve, 900));
   try {
     await relaunch();
   } catch (e) {
     // The new version is installed; only the automatic restart failed.
-    errorKind.value = "download";
-    errorMessage.value = "The update is installed. Quit and reopen Meeqat to finish.";
-    status.value = "error";
+    setError("download", "The update is installed. Quit and reopen Meeqat to finish.");
     console.error("[update] relaunch failed", e);
   }
 }
@@ -341,64 +370,29 @@ function shouldPromptFor(version: string): boolean {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// Dev-only simulator: `bun dev`, then open /?update-sim=<scenario> in a browser
-// to walk the whole UI flow without a release. Stripped from production builds.
-//   desktop     · update found, download with a known size, install + restart
-//   nosize      · update found, download with no size (indeterminate bar)
-//   android     · update found, APK download, system installer opens
-//   permission  · Android without the "install unknown apps" grant
-//   fail        · download drops at 40%, then a retry succeeds
-//   offline     · the check can't reach GitHub
-//   uptodate    · already on the latest version
-// ---------------------------------------------------------------------------
-type SimScenario = "desktop" | "nosize" | "android" | "permission" | "fail" | "offline" | "uptodate";
-let simFailedOnce = false;
-
+// ── Dev-only simulator ──────────────────────────────────────────────────────
+// `bun dev`, then open /?update-sim=<scenario> in a browser to walk the whole UI flow without a
+// release (scenarios: utils/updateSim.ts). It drives the same transitions as the real flow and is
+// loaded on demand in dev only, so production builds carry none of it.
 function simScenario(): SimScenario | null {
   if (!import.meta.dev || typeof window === "undefined" || getPlatform() !== "web") return null;
   return (new URLSearchParams(window.location.search).get("update-sim") as SimScenario) || null;
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-async function simCheck(s: SimScenario) {
-  await sleep(900);
-  if (s === "offline") throw new TypeError("Failed to fetch");
-  if (s === "uptodate") {
-    status.value = "uptodate";
-    return;
-  }
-  latestVersion.value = "3.4.0";
-  releaseNotes.value = "• Widget caption no longer overlaps\n• Download progress on Android\n• Clearer update errors";
-  status.value = "available";
-}
-
-async function simInstall(s: SimScenario) {
-  if (s === "permission" && !simFailedOnce) {
-    simFailedOnce = true;
-    return fail(`Plugin invoke error: ${ERR_INSTALL_PERMISSION} Allow Meeqat to install apps, then tap Install again.`, "download");
-  }
-  status.value = "downloading";
-  resetProgress();
-  const total = 31_400_000;
-  totalBytes.value = s === "nosize" ? null : total;
-  for (let d = 0; d <= total; d += 1_300_000) {
-    await sleep(120);
-    downloadedBytes.value = d;
-    if (s === "fail" && !simFailedOnce && d > total * 0.4) {
-      simFailedOnce = true;
-      return fail(new Error("error sending request for url"), "download");
-    }
-  }
-  downloadedBytes.value = total;
-  if (s === "android" || s === "permission") {
-    status.value = "ready";
+const simHost: SimHost = {
+  available: (version, notes) => setAvailable(version, notes, {}),
+  upToDate: setUpToDate,
+  downloading: setDownloading,
+  progress: setProgress,
+  ready: () => {
+    setReady();
     cue("updateReady");
-    return;
-  }
-  status.value = "installing"; // a real build relaunches here
-}
+  },
+  installing: setInstalling, // a real build relaunches here
+  fail,
+  permissionDenied: () =>
+    fail(`Plugin invoke error: ${ERR_INSTALL_PERMISSION} Allow Meeqat to install apps, then tap Install again.`, "download"),
+};
 
 export function useAppUpdate() {
   return {
@@ -412,7 +406,7 @@ export function useAppUpdate() {
     errorMessage: readonly(errorMessage),
     errorKind: readonly(errorKind),
     updatePlatform,
-    isUpdateAvailable,
+    hasUpdate,
     isBusy,
     checkForUpdate,
     downloadAndInstall,

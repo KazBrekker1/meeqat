@@ -1,7 +1,7 @@
 // Where the sky view looks and how directions land on the screen: a zenith-up camera with a
 // stereographic projection (shapes stay true, so constellations look right even at 180°).
 // Pixels are device pixels; the caller decides the canvas size and the centre point.
-import { RAD, altAzOf, clamp, mulVec, wrapPi, wrapTau, type Mat3, type Vec3 } from "./vec";
+import { RAD, altAzOf, clamp, wrapPi, wrapTau, type Mat3, type Vec3 } from "./vec";
 
 export const FOV_MIN = 20;
 export const FOV_MAX = 180;
@@ -40,7 +40,7 @@ export function camera(alt: number, az: number, k: number, cx: number, cy: numbe
 }
 
 /** Horizon direction (read from `d` at `o`) → pixels in out[oo], out[oo + 1]; false when behind the viewer. */
-export function project(cam: Camera, d: ArrayLike<number>, out: number[] | Float32Array, o = 0, oo = 0): boolean {
+export function project(cam: Camera, d: ArrayLike<number>, out: { [i: number]: number }, o = 0, oo = 0): boolean {
   const x = d[o]!, y = d[o + 1]!, z = d[o + 2]!;
   const X = x * cam.r[0] + y * cam.r[1] + z * cam.r[2];
   const Y = x * cam.u[0] + y * cam.u[1] + z * cam.u[2];
@@ -93,15 +93,25 @@ export function zoomAt(v: ViewState, factor: number, x: number, y: number, cx: n
 
 /** Projects every J2000 direction in `dirs` through `rot` and the camera into `out` (x, y per item; NaN when hidden). */
 export function projectAll(cam: Camera, rot: Mat3, dirs: Float32Array, out: Float32Array): Float32Array {
-  const p = [0, 0];
+  // rot and the camera basis folded into one matrix: a single 3×3 per point, no per-point arrays.
+  const [r0, r1, r2] = cam.r, [u0, u1, u2] = cam.u, [f0, f1, f2] = cam.f;
+  const m0 = r0 * rot[0] + r1 * rot[3] + r2 * rot[6], m1 = r0 * rot[1] + r1 * rot[4] + r2 * rot[7], m2 = r0 * rot[2] + r1 * rot[5] + r2 * rot[8];
+  const n0 = u0 * rot[0] + u1 * rot[3] + u2 * rot[6], n1 = u0 * rot[1] + u1 * rot[4] + u2 * rot[7], n2 = u0 * rot[2] + u1 * rot[5] + u2 * rot[8];
+  const k0 = f0 * rot[0] + f1 * rot[3] + f2 * rot[6], k1 = f0 * rot[1] + f1 * rot[4] + f2 * rot[7], k2 = f0 * rot[2] + f1 * rot[5] + f2 * rot[8];
+  const margin = 8;
   for (let i = 0, n = dirs.length / 3; i < n; i++) {
-    const d = mulVec(rot, dirs, i * 3);
-    if (project(cam, d, p) && onScreen(cam, p[0]!, p[1]!, 8)) {
-      out[i * 2] = p[0]!;
-      out[i * 2 + 1] = p[1]!;
-    } else {
-      out[i * 2] = out[i * 2 + 1] = Number.NaN;
+    const x = dirs[i * 3]!, y = dirs[i * 3 + 1]!, z = dirs[i * 3 + 2]!;
+    const Z = k0 * x + k1 * y + k2 * z;
+    if (Z >= BEHIND) {
+      const s = (2 / (1 + Z)) * cam.k;
+      const px = cam.cx + (m0 * x + m1 * y + m2 * z) * s, py = cam.cy - (n0 * x + n1 * y + n2 * z) * s;
+      if (px > -margin && py > -margin && px < cam.w + margin && py < cam.h + margin) {
+        out[i * 2] = px;
+        out[i * 2 + 1] = py;
+        continue;
+      }
     }
+    out[i * 2] = out[i * 2 + 1] = Number.NaN;
   }
   return out;
 }
@@ -132,11 +142,13 @@ export function pick(p: PickInput): Hit | null {
     if (d < p.radius * 1.6 && d < bs) { bs = d; best = { kind: "body", index }; }
   });
   if (best) return best;
+  const r2 = p.radius * p.radius;
   for (let i = 0; i < p.starMag.length; i++) {
     const sx = p.starXY[i * 2]!;
     if (Number.isNaN(sx)) continue;
-    const d = Math.hypot(sx - p.x, p.starXY[i * 2 + 1]! - p.y);
-    if (d > p.radius) continue;
+    const dx = sx - p.x, dy = p.starXY[i * 2 + 1]! - p.y;
+    if (dx * dx + dy * dy > r2) continue;
+    const d = Math.hypot(dx, dy);
     const score = d + p.starMag[i]! * (p.radius / 7);
     if (score < bs) { bs = score; best = { kind: "star", index: i }; }
   }

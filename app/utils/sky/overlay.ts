@@ -6,7 +6,7 @@ import type { SkyState } from "./astro";
 import type { SkyCatalog } from "./catalog";
 import type { PlanetKey } from "./planets";
 import { fovForK, onScreen, project, type Camera } from "./view";
-import { RAD, mulVec, vecFromAltAz, wrapPi } from "./vec";
+import { RAD, mulVecInto, vecFromAltAz, wrapPi } from "./vec";
 
 export type OverlayBody =
   | { kind: "planet"; key: PlanetKey; x: number; y: number }
@@ -40,7 +40,15 @@ export interface OverlayInput {
 }
 
 const FONT = "ui-sans-serif, system-ui, -apple-system, sans-serif";
-const COMPASS = [["N", 0], ["NE", 45], ["E", 90], ["SE", 135], ["S", 180], ["SW", 225], ["W", 270], ["NW", 315]] as const;
+const COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
+/** Fixed horizon-frame directions, built once: the horizon circle (every degree) and the compass letters, just below it. */
+const HORIZON = new Float64Array(361 * 3);
+const COMPASS_DIRS = new Float64Array(COMPASS.length * 3);
+for (let az = 0; az <= 360; az++) HORIZON.set(vecFromAltAz(0, az * RAD), az * 3);
+COMPASS.forEach((_, i) => COMPASS_DIRS.set(vecFromAltAz(-1.2 * RAD, i * 45 * RAD), i * 3));
+/** Per-frame scratch: a projected point, and a rotated direction. */
+const P = new Float64Array(2);
+const D = new Float64Array(3);
 /** Explore's search bar and time slider cover the screen edges (CSS px). */
 const EDGE = { top: 76, bottom: 124, side: 30 };
 
@@ -107,29 +115,31 @@ function label(ctx: CanvasRenderingContext2D, text: string, x: number, y: number
 export function drawOverlay(ctx: CanvasRenderingContext2D, o: OverlayInput): OverlayBody[] {
   const { cam, sky, cat, dpr, explore } = o;
   const bodies: OverlayBody[] = [];
-  const p = [0, 0];
-  const at = (d: ArrayLike<number>, margin: number) => project(cam, d, p) && onScreen(cam, p[0]!, p[1]!, margin * dpr);
+  const p = P;
+  const at = (d: ArrayLike<number>, margin: number, off = 0) => project(cam, d, p, off) && onScreen(cam, p[0]!, p[1]!, margin * dpr);
   ctx.clearRect(0, 0, cam.w, cam.h);
   ctx.textBaseline = "middle";
 
   // Horizon and compass letters
-  const horizon = new Path2D();
+  const hc = explore ? "rgba(170,180,255,.4)" : "rgba(170,180,255,.32)";
+  ctx.lineWidth = (explore ? 1 : 0.8) * dpr;
+  ctx.strokeStyle = hc;
+  ctx.beginPath();
   let have = false, hx = 0, hy = 0;
   for (let az = 0; az <= 360; az++) {
-    const ok = project(cam, vecFromAltAz(0, az * RAD), p);
-    if (ok && have && Math.hypot(p[0]! - hx, p[1]! - hy) < cam.w * 0.5) horizon.lineTo(p[0]!, p[1]!);
-    else if (ok) horizon.moveTo(p[0]!, p[1]!);
+    const ok = project(cam, HORIZON, p, az * 3);
+    if (ok && have && Math.hypot(p[0]! - hx, p[1]! - hy) < cam.w * 0.5) ctx.lineTo(p[0]!, p[1]!);
+    else if (ok) ctx.moveTo(p[0]!, p[1]!);
     have = ok;
     hx = p[0]!;
     hy = p[1]!;
   }
-  const hc = explore ? "rgba(170,180,255,.4)" : "rgba(170,180,255,.32)";
-  ctx.lineWidth = (explore ? 1 : 0.8) * dpr;
-  ctx.strokeStyle = hc;
-  ctx.stroke(horizon);
+  ctx.stroke();
   ctx.font = `600 ${(explore ? 11 : 10) * dpr}px ${FONT}`;
   ctx.textAlign = "center";
-  for (const [t, az] of COMPASS) if (at(vecFromAltAz(-1.2 * RAD, az * RAD), -10)) label(ctx, t, p[0]!, p[1]! + 6 * dpr, hc);
+  COMPASS.forEach((t, i) => {
+    if (at(COMPASS_DIRS, -10, i * 3)) label(ctx, t, p[0]!, p[1]! + 6 * dpr, hc);
+  });
 
   // Planets (named and tappable in explore)
   ctx.font = `${12 * dpr}px ${FONT}`;
@@ -152,17 +162,19 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, o: OverlayInput): Ove
   ctx.font = `${11 * dpr}px ${FONT}`;
   for (const s of cat.names.stars) {
     if (cat.starMag[s.index]! > magCut) continue;
-    const d = mulVec(sky.rot, cat.starDirs, s.index * 3);
-    if (at(d, -8)) label(ctx, s.en, p[0]! + 6 * dpr, p[1]!, d[2] < 0 ? "rgba(255,255,255,.3)" : "rgba(255,255,255,.72)");
+    mulVecInto(sky.rot, cat.starDirs, s.index * 3, D);
+    if (at(D, -8)) label(ctx, s.en, p[0]! + 6 * dpr, p[1]!, D[2]! < 0 ? "rgba(255,255,255,.3)" : "rgba(255,255,255,.72)");
   }
   const rankCut = fov > 110 ? 1 : fov > 60 ? 2 : 3;
   ctx.font = `600 ${10 * dpr}px ${FONT}`;
   ctx.textAlign = "center";
-  cat.names.constellations.forEach((c, i) => {
-    if (c.rank > rankCut && i !== o.figure) return;
-    const d = mulVec(sky.rot, c.label);
-    if (at(d, -20)) label(ctx, c.en.toUpperCase(), p[0]!, p[1]!, i === o.figure ? "rgba(252,211,77,.95)" : d[2] < 0 ? "rgba(165,180,255,.28)" : "rgba(165,180,255,.55)");
-  });
+  const constellations = cat.names.constellations;
+  for (let i = 0; i < constellations.length; i++) {
+    const c = constellations[i]!;
+    if (c.rank > rankCut && i !== o.figure) continue;
+    mulVecInto(sky.rot, c.label, 0, D);
+    if (at(D, -20)) label(ctx, c.en.toUpperCase(), p[0]!, p[1]!, i === o.figure ? "rgba(252,211,77,.95)" : D[2]! < 0 ? "rgba(165,180,255,.28)" : "rgba(165,180,255,.55)");
+  }
 
   // Sun and Moon
   ctx.font = `${12 * dpr}px ${FONT}`;
@@ -182,9 +194,11 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, o: OverlayInput): Ove
 
   // Qibla: a marker on the horizon, or an arrow at the edge pointing to it
   if (o.qiblaAz != null) {
-    const d = vecFromAltAz(0, o.qiblaAz);
+    D[0] = Math.sin(o.qiblaAz);
+    D[1] = Math.cos(o.qiblaAz);
+    D[2] = 0;
     const inner = { l: EDGE.side * dpr, r: cam.w - EDGE.side * dpr, t: EDGE.top * dpr, b: cam.h - EDGE.bottom * dpr };
-    const projected = project(cam, d, p);
+    const projected = project(cam, D, p);
     if (projected && p[0]! > inner.l && p[0]! < inner.r && p[1]! > inner.t && p[1]! < inner.b) {
       kaaba(ctx, p[0]!, p[1]!, dpr);
       ctx.textAlign = "center";

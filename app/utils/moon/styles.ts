@@ -17,7 +17,7 @@
 // Maps: albedo = NASA SVS CGI Moon Kit LROC WAC colour as greyscale (albedo-512.webp); duotone
 // samples the full LROC map (the photo's lroc-1024.webp) as greyscale. Public domain (NASA SVS).
 
-import { PX_LAT, PX_LON, PX_MU0, PX_X, PX_Y, PX_Z, projectBody, projectPixel, renderMoon, smooth, sphereFrame, type MoonMap, type RenderParams, type SphereFrame } from "./sphere";
+import { PX_LAT, PX_LON, PX_MU0, PX_X, PX_Y, PX_Z, linearToSrgb8, projectBody, projectPixel, renderMoon, smooth, sphereFrame, type MoonMap, type RenderParams, type SphereFrame } from "./sphere";
 
 export const MOON_STYLES = ["photo", "engraved", "manuscript", "duotone", "stipple", "glass"] as const;
 export type MoonStyle = (typeof MOON_STYLES)[number];
@@ -125,8 +125,12 @@ function fwidth(F: Fields, a: Float32Array, q: number, wrap = 0): number {
   const W = F.W, c = F.cov;
   const dx = c[q + 1]! > 0 ? a[q + 1]! - a[q]! : a[q]! - a[q - 1]!, dy = c[q + W]! > 0 ? a[q + W]! - a[q]! : a[q]! - a[q - W]!;
   if (!wrap) return Math.abs(dx) + Math.abs(dy);
-  const w = (d: number) => { d = Math.abs(d); return d > wrap / 2 ? wrap - d : d; };
-  return w(dx) + w(dy);
+  return wrapAbs(dx, wrap) + wrapAbs(dy, wrap);
+}
+/** |d| on a circle of circumference `wrap`. */
+function wrapAbs(d: number, wrap: number): number {
+  d = Math.abs(d);
+  return d > wrap / 2 ? wrap - d : d;
 }
 // Lunar photometry (as the photo renderer): Lommel–Seeliger + a little Lambert; `soft` widens the terminator.
 function lunarL(mu0: number, z: number, soft = .05): number {
@@ -186,9 +190,9 @@ interface Out {
   width: number;
   data: Uint8ClampedArray;
 }
-function put(out: Out, q: number, c: Rgb, a: number): void {
+function put(out: Out, q: number, c: ArrayLike<number>, a: number): void {
   const px = out.data, o = q * 4;
-  px[o] = c[0]; px[o + 1] = c[1]; px[o + 2] = c[2]; px[o + 3] = a * 255;
+  px[o] = c[0]!; px[o + 1] = c[1]!; px[o + 2] = c[2]!; px[o + 3] = a * 255;
 }
 function each(F: Fields, fn: (q: number) => void): void {
   const { W, x0, x1, cov } = F;
@@ -202,7 +206,18 @@ const C = {
   navy: hex("#0e1434"), navyDeep: hex("#0a0f2a"), cream: hex("#f4ecd6"), ink: hex("#3a2812"),
   lapisHi: hex("#233a8e"), lapisLo: hex("#111a4c"), goldLo: hex("#a97b2c"), goldHi: hex("#f3d68a"), goldSpec: hex("#fff3cf"), sepia: hex("#6e4a1c"),
 };
-const lerp3 = (a: Rgb, b: Rgb, t: number): Rgb => [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)];
+/**
+ * dst = a + (b − a)·t, per channel; returns dst. `dst` may be `a` or `b` (each channel only reads
+ * its own). Styles paint a pixel by mixing into a few module-level scratch colours, so no pixel
+ * allocates a [r, g, b].
+ */
+function mixInto(dst: Float64Array, a: ArrayLike<number>, b: ArrayLike<number>, t: number): Float64Array {
+  dst[0] = a[0]! + (b[0]! - a[0]!) * t;
+  dst[1] = a[1]! + (b[1]! - a[1]!) * t;
+  dst[2] = a[2]! + (b[2]! - a[2]!) * t;
+  return dst;
+}
+const COL = new Float64Array(3), GOLD = new Float64Array(3), LAP = new Float64Array(3), LIT = new Float64Array(3), NIGHT = new Float64Array(3);
 
 /** Engraved — copperplate hatching along the lunar parallels, line width ∝ light. Cream on navy. Below R 40 px: an even tone. */
 function engraved(out: Out, F: Fields): void {
@@ -234,7 +249,7 @@ function engraved(out: Out, F: Fields): void {
     let a = 1 - (1 - c1) * (1 - c2) * (1 - cn);
     const rim = limbLine(F, q, 1.1) * (.22 + .5 * (1 - night));
     a = 1 - (1 - a) * (1 - rim);
-    put(out, q, lerp3(lerp3(C.navyDeep, C.navy, F.z[q]!), C.cream, a), F.cov[q]!);
+    put(out, q, mixInto(COL, mixInto(COL, C.navyDeep, C.navy, F.z[q]!), C.cream, a), F.cov[q]!);
   });
 }
 
@@ -252,7 +267,7 @@ function stipple(out: Out, F: Fields): void {
     let a = acc ? 1 - (1 - acc[q]! * .95) * (1 - tone[q]! * .12) : tone[q]! * .95;
     const night = 1 - smooth(-.04, .04, F.mu0[q]!);
     a = 1 - (1 - a) * (1 - limbLine(F, q, 1.1) * (.2 + .45 * (1 - night)));
-    put(out, q, lerp3(lerp3(C.navyDeep, C.navy, F.z[q]!), C.cream, a), F.cov[q]!);
+    put(out, q, mixInto(COL, mixInto(COL, C.navyDeep, C.navy, F.z[q]!), C.cream, a), F.cov[q]!);
   });
 }
 
@@ -268,33 +283,34 @@ function manuscript(out: Out, F: Fields): void {
   each(F, (q) => {
     const x = F.nx[q]!, y = F.ny[q]!, z = F.z[q]!, m0 = F.mu0[q]!;
     const sheen = x * Lx + y * Ly + z * Lz, g = smooth(-.1, 1, sheen);
-    let gold = lerp3(C.goldLo, C.goldHi, g);
-    gold = lerp3(gold, C.goldSpec, Math.pow(clamp(sheen), 14) * .6);
+    mixInto(GOLD, C.goldLo, C.goldHi, g);
+    mixInto(GOLD, GOLD, C.goldSpec, Math.pow(clamp(sheen), 14) * .6);
     const k = .82 + .18 * smooth(0, .3, m0);
-    gold = [gold[0] * k, gold[1] * k, gold[2] * k];
-    gold = lerp3(gold, C.sepia, mare[q]! * (small ? .45 : .16)); // a faint wash under the stipple
-    if (acc) gold = lerp3(gold, C.sepia, acc[q]! * .9);
-    let lap = lerp3(C.lapisLo, C.lapisHi, Math.pow(z, .8) * .75);
-    lap = lerp3(lap, [lap[0] * .8, lap[1] * .84, lap[2] * .88], mare[q]! * .6);
-    if (fleck) lap = lerp3(lap, C.goldHi, fleck[q]! * .7);
+    GOLD[0]! *= k; GOLD[1]! *= k; GOLD[2]! *= k;
+    mixInto(GOLD, GOLD, C.sepia, mare[q]! * (small ? .45 : .16)); // a faint wash under the stipple
+    if (acc) mixInto(GOLD, GOLD, C.sepia, acc[q]! * .9);
+    mixInto(LAP, C.lapisLo, C.lapisHi, Math.pow(z, .8) * .75);
+    const dim = mare[q]! * .6; // maria darken the night side a touch: lerp(lap, lap·(.8, .84, .88), dim)
+    LAP[0]! *= 1 - .2 * dim; LAP[1]! *= 1 - .16 * dim; LAP[2]! *= 1 - .12 * dim;
+    if (fleck) mixInto(LAP, LAP, C.goldHi, fleck[q]! * .7);
     const fw = Math.max(1e-4, fwidth(F, F.mu0, q)), day = clamp(m0 / fw + .5);
-    let col = lerp3(lap, gold, day);
+    mixInto(COL, LAP, GOLD, day);
     // ink line along the terminator (≈ 1 px), only where the terminator is on the disc
     const ink = clamp(1 - Math.abs(m0) / (fw * (small ? .7 : 1.1))) * (F.frac < .995 ? .8 : 0);
-    col = lerp3(col, C.ink, ink);
-    col = lerp3(col, C.goldHi, limbLine(F, q, small ? 1 : 1.3) * .95);
-    put(out, q, col, F.cov[q]!);
+    mixInto(COL, COL, C.ink, ink);
+    mixInto(COL, COL, C.goldHi, limbLine(F, q, small ? 1 : 1.3) * .95);
+    put(out, q, COL, F.cov[q]!);
   });
 }
 
 /** Duotone — the real LROC albedo under true lunar lighting, mapped into the app's navy → indigo → cream. */
 const RAMP = ([[0, "#0d1336"], [.12, "#1b2259"], [.3, "#3b3f86"], [.5, "#7577b9"], [.68, "#b3b4e6"], [.84, "#e6e1f4"], [1, "#fffaee"]] as const).map(([t, h]) => [t, hex(h)] as const);
-function ramp(v: number): Rgb {
+function ramp(v: number): Float64Array {
   for (let k = 1; k < RAMP.length; k++) {
     const [t1, c1] = RAMP[k]!;
-    if (v <= t1) { const [t0, c0] = RAMP[k - 1]!; return lerp3(c0, c1, (v - t0) / (t1 - t0)); }
+    if (v <= t1) { const [t0, c0] = RAMP[k - 1]!; return mixInto(new Float64Array(3), c0, c1, (v - t0) / (t1 - t0)); }
   }
-  return RAMP[RAMP.length - 1]![1];
+  return Float64Array.from(RAMP[RAMP.length - 1]![1]);
 }
 const LUT = Array.from({ length: 256 }, (_, i) => ramp(i / 255));
 function duotone(out: Out, F: Fields): void {
@@ -303,8 +319,7 @@ function duotone(out: Out, F: Fields): void {
     const m0 = F.mu0[q]!, A = F.A[q]!, al = Math.pow(clamp(.5 + (A - .5) * 1.1), 2.2), L = lunarL(m0 + (A - .45) * .02, F.z[q]!, .05);
     const dark = 1 - smooth(-.05, .02, m0);
     const lin = al * L * expo + al * es * dark + .004;
-    const v = Math.pow(lin, 1 / 2.2);
-    put(out, q, LUT[Math.min(255, (v * 255) | 0)]!, F.cov[q]!);
+    put(out, q, LUT[linearToSrgb8(lin)]!, F.cov[q]!);
   });
 }
 
@@ -317,17 +332,17 @@ function glass(out: Out, F: Fields): void {
   each(F, (q) => {
     const x = F.nx[q]!, y = F.ny[q]!, z = F.z[q]!, m0 = F.mu0[q]!;
     const day = smooth(-.14, .3, m0), mare = smooth(.5, .3, F.A[q]!);
-    let lit = lerp3(G.lav, G.white, Math.pow(z, .8) * .92);
-    lit = lerp3(lit, G.mare, mare * .38);
+    mixInto(LIT, G.lav, G.white, Math.pow(z, .8) * .92);
+    mixInto(LIT, LIT, G.mare, mare * .38);
     // gentle specular from the true sun, reflected toward the viewer
     const spec = Math.pow(clamp((x * hx + y * hy + z * hz) / hn), 24) * .2;
-    lit = lerp3(lit, WHITE, spec);
-    const night = lerp3(G.deep, G.mid, Math.pow(z, 1.5) * .7);
-    let col = lerp3(night, lit, day);
+    mixInto(LIT, LIT, WHITE, spec);
+    mixInto(NIGHT, G.deep, G.mid, Math.pow(z, 1.5) * .7);
+    mixInto(COL, NIGHT, LIT, day);
     const fres = Math.pow(1 - z, 2.4);
-    col = lerp3(col, G.rim, fres * (1 - day) * .45); // cool rim on the night side
-    col = lerp3(col, G.white, fres * day * .3);      // bright rim on the day side
-    put(out, q, col, F.cov[q]!);
+    mixInto(COL, COL, G.rim, fres * (1 - day) * .45); // cool rim on the night side
+    mixInto(COL, COL, G.white, fres * day * .3);      // bright rim on the day side
+    put(out, q, COL, F.cov[q]!);
   });
 }
 

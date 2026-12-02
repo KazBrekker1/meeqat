@@ -5,6 +5,7 @@ import { isNative } from "@/utils/platform";
 import { createChallenge, createState, createVerifier } from "@/utils/pkce";
 import { getSettingsStore } from "@/utils/store";
 import { cue } from "@/utils/sounds";
+import { createSerialQueue } from "@/utils/async";
 
 export type TogetherStatus = "signed-out" | "connecting" | "ready" | "error";
 
@@ -18,6 +19,8 @@ const userId = ref<string | null>(null);
 /** The stored session was checked against the server during this page load. */
 let verified = false;
 let ensuring: Promise<boolean> | null = null;
+/** Session work (connect, redeem, sign-out) runs one at a time; a failure doesn't stop the next. */
+const sessionWork = createSerialQueue();
 
 // --- Native apps (desktop/Android): the PocketBase session comes from a PKCE
 // hand-off through the browser (/native-login) and lives in the settings store.
@@ -226,11 +229,7 @@ export function useTogether() {
 
   /** Runs `fn` after any in-flight session work; later callers of ensureSession wait for it. */
   function exclusive(fn: () => Promise<boolean>): Promise<boolean> {
-    const prev = ensuring;
-    const run: Promise<boolean> = (async () => {
-      await prev?.catch(() => false);
-      return fn();
-    })().finally(() => {
+    const run: Promise<boolean> = sessionWork.enqueue(fn).finally(() => {
       if (ensuring === run) ensuring = null;
     });
     ensuring = run;
@@ -357,7 +356,7 @@ export function useTogether() {
   }
 
   /**
-   * Hook for handing the session to native code (Unit C: the desktop listener).
+   * Hook for handing the session to native code (the desktop Rust listener).
    * `cb` gets `{url, token}` on sign-in and every refresh, `null` on sign-out,
    * and is called right away if a session is already loaded. Returns an unsubscribe.
    */

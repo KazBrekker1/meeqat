@@ -13,7 +13,7 @@
           Updates are delivered through the App Store.
         </span>
         <UButton
-          v-else-if="isUpdateAvailable && updateStatus !== 'installing'"
+          v-else-if="hasUpdate && updateStatus !== 'installing'"
           size="sm"
           color="primary"
           :icon="updateStatus === 'error' && updateErrorKind !== 'permission' ? 'i-lucide-rotate-cw' : 'i-lucide-download'"
@@ -63,7 +63,7 @@ const {
   latestVersion,
   errorKind: updateErrorKind,
   updatePlatform,
-  isUpdateAvailable,
+  hasUpdate,
   isBusy: updateBusy,
   checkForUpdate,
   downloadAndInstall,

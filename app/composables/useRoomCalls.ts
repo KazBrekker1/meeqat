@@ -8,6 +8,7 @@ import type {
   UsersResponse,
 } from "@/types/together";
 import { cue } from "@/utils/sounds";
+import { createLatest } from "@/utils/async";
 
 export type Prayer = CallsResponse["prayer"];
 export type OptionKind = NonNullable<PollOptionsResponse["kind"]>;
@@ -77,7 +78,7 @@ export function useRoomCalls(roomId: string, enabled: Ref<boolean>) {
 
   // Ignore responses from a fetch that a newer one has superseded, and replay
   // events that arrived while a fetch was in flight (its snapshot may predate them).
-  let generation = 0;
+  const fetches = createLatest();
   const replay: Array<() => void> = [];
   function onEvent<T extends Row>(list: Ref<T[]>) {
     return (e: RecordSubscription<T>) => {
@@ -88,7 +89,7 @@ export function useRoomCalls(roomId: string, enabled: Ref<boolean>) {
   }
 
   async function refresh(): Promise<void> {
-    const gen = ++generation;
+    const gen = fetches.next();
     loading.value = true;
     error.value = null;
     try {
@@ -108,7 +109,7 @@ export function useRoomCalls(roomId: string, enabled: Ref<boolean>) {
         client.collection("poll_votes").getFullList<PollVote>({ filter: ofActiveCalls }),
         client.collection("messages").getFullList<Message>({ filter: ofActiveCalls, expand: "user", sort: "created" }),
       ]);
-      if (gen !== generation) return;
+      if (!fetches.isCurrent(gen)) return;
       calls.value = c;
       participants.value = p;
       options.value = o;
@@ -116,9 +117,9 @@ export function useRoomCalls(roomId: string, enabled: Ref<boolean>) {
       messages.value = m;
       for (const apply of replay.splice(0)) apply();
     } catch (err) {
-      if (gen === generation) error.value = describeError(err, "Couldn't load calls — retry");
+      if (fetches.isCurrent(gen)) error.value = describeError(err, "Couldn't load calls — retry");
     } finally {
-      if (gen === generation) {
+      if (fetches.isCurrent(gen)) {
         loading.value = false;
         replay.length = 0;
       }
@@ -138,7 +139,7 @@ export function useRoomCalls(roomId: string, enabled: Ref<boolean>) {
   function stop(): void {
     stopLive?.();
     stopLive = null;
-    generation++; // drop any in-flight fetch
+    fetches.invalidate(); // drop any in-flight fetch
     loading.value = false;
     replay.length = 0;
   }

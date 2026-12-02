@@ -85,11 +85,12 @@ const { ensureSession: ensureTogetherSession } = useTogether();
 const nativeAccount = getPlatform() !== 'web';
 const passkeyFailed = ref(false);
 
+// `immediate`: the dialog mounts on its first open, so it can start out open.
 watch(isOpen, (open) => {
   if (!open) return;
   if (nativeAccount) void ensureTogetherSession();
   else void refreshAccount();
-});
+}, { immediate: true });
 
 // Moon style picker: live thumbnails of every style at the current phase.
 const pickerPhase = computed(() => lunarPhase(getNow()));

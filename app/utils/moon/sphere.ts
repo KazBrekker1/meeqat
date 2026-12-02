@@ -172,7 +172,19 @@ export function moonView(date: Date, lat: number, lng: number, opts: { orientati
 // Renderer
 // ─────────────────────────────────────────────────────────────────────────────
 const toLin = (c: number) => Math.pow(c, 2.2);
-const toSrgb = (c: number) => Math.pow(c > 0 ? c : 0, 1 / 2.2);
+
+/**
+ * Linear 0…1 → 8-bit gamma-2.2, from a 4096-entry table instead of a pow() per pixel. The table is
+ * indexed by √c (gamma's slope is steepest near black, where a linear index would be several levels
+ * off); every entry is the exact rounded value, so the result is within one level of
+ * `Math.round(Math.pow(c, 1 / 2.2) * 255)` over [0, 1]. NaN and negatives give 0, above 1 gives 255.
+ */
+const SRGB8 = new Uint8Array(4096);
+for (let i = 0; i < 4096; i++) SRGB8[i] = Math.round(Math.pow((i / 4095) ** 2, 1 / 2.2) * 255);
+export function linearToSrgb8(c: number): number {
+  if (!(c > 0)) return 0;
+  return SRGB8[c >= 1 ? 4095 : (Math.sqrt(c) * 4095 + 0.5) | 0]!;
+}
 export const smooth = (a: number, b: number, x: number) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 
 /** Linear-RGB floats, row-major. */
@@ -353,7 +365,7 @@ export function renderMoon<T extends { width: number; height: number; data: Uint
       }
     }
     const q = (j * W + i) * 4;
-    px[q] = toSrgb(r) * 255; px[q + 1] = toSrgb(g) * 255; px[q + 2] = toSrgb(b) * 255; px[q + 3] = cov * 255;
+    px[q] = linearToSrgb8(r); px[q + 1] = linearToSrgb8(g); px[q + 2] = linearToSrgb8(b); px[q + 3] = cov * 255;
   }
   return out;
 }

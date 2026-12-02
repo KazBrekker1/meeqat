@@ -1,4 +1,5 @@
-// Smoke test for the web build. Run the image first (Task 9, Step 4), then:
+// Smoke test for the web build. Serve it first (Dockerfile.web, or `bun generate` and any static
+// server with SPA fallback), then:
 //   WEB_URL=http://localhost:8088 bun run test:e2e
 import { chromium } from "playwright";
 

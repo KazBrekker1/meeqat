@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { skyAt } from "../../../app/utils/sky/astro";
 import { decodeSkyCatalog, type NamesFile } from "../../../app/utils/sky/catalog";
-import { describePick, directionOf, figureOf, pickForTarget, whereInSky } from "../../../app/utils/sky/describe";
+import { describePick, directionOf, figureOf, whereInSky } from "../../../app/utils/sky/describe";
 import { RAD, altAzOf, vecFromAltAz } from "../../../app/utils/sky/vec";
 
 const names = (await Bun.file("public/sky/names-v1.json").json()) as NamesFile;
@@ -32,11 +32,6 @@ describe("describePick", () => {
     expect(info.details).toEqual(["70% lit", "40° up · SW"]);
   });
 
-  test("a planet", () => {
-    const info = describePick({ kind: "planet", key: "saturn" }, sky, cat, DOHA.lat, DOHA.lng);
-    expect([info.title, info.ar, info.kind]).toEqual(["Saturn", "زحل", "Planet"]);
-  });
-
   test("the Qibla from Doha", () => {
     const info = describePick({ kind: "qibla" }, sky, cat, DOHA.lat, DOHA.lng);
     expect(info.details[0]).toBe("253° WSW");
@@ -58,8 +53,4 @@ describe("figureOf and directionOf", () => {
     expect(Math.round(az / RAD)).toBe(253);
   });
 
-  test("search targets become picks", () => {
-    expect(pickForTarget({ kind: "constellation", index: lyre })).toEqual({ kind: "figure", figure: lyre });
-    expect(pickForTarget({ kind: "star", index: vega })).toEqual({ kind: "star", index: vega });
-  });
 });

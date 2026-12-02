@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { FOV_MAX, FOV_MIN, camera, fovForK, kForFov, pan, pick, project, projectAll, unproject, zoomAt } from "../../../app/utils/sky/view";
-import { RAD, altAzOf, angleBetween, vecFromAltAz, type Mat3 } from "../../../app/utils/sky/vec";
+import { FOV_MAX, FOV_MIN, camera, fovForK, kForFov, onScreen, pan, pick, project, projectAll, unproject, zoomAt } from "../../../app/utils/sky/view";
+import { RAD, altAzOf, angleBetween, mulVec, vecFromAltAz, type Mat3 } from "../../../app/utils/sky/vec";
 
 const W = 1000, H = 600;
 const cam = camera(30 * RAD, 200 * RAD, kForFov(100, W), W / 2, H / 2, W, H);
@@ -71,6 +71,27 @@ describe("pan and zoom", () => {
   test("zoom is clamped", () => {
     expect(zoomAt({ alt: 0, az: 0, fovDeg: 30 }, 0.1, 500, 300, 500, 300, W, H).fovDeg).toBe(FOV_MIN);
     expect(zoomAt({ alt: 0, az: 0, fovDeg: 150 }, 3, 500, 300, 500, 300, W, H).fovDeg).toBe(FOV_MAX);
+  });
+});
+
+describe("projectAll", () => {
+  test("agrees with rotating each direction and projecting it on its own", () => {
+    // 40° about the vertical, then tilted: any rotation matrix will do
+    const c = Math.cos(0.7), sn = Math.sin(0.7), rot: Mat3 = [c, -sn, 0, sn * 0.8, c * 0.8, -0.6, sn * 0.6, c * 0.6, 0.8];
+    const dirs = new Float32Array(300);
+    for (let i = 0; i < dirs.length / 3; i++) dirs.set(vecFromAltAz((-80 + i * 1.6) * RAD, i * 37 * RAD), i * 3);
+    const out = projectAll(cam, rot, dirs, new Float32Array(200));
+    let shown = 0;
+    for (let i = 0; i < 100; i++) {
+      const d = mulVec(rot, dirs, i * 3), p = [0, 0];
+      if (project(cam, d, p) && onScreen(cam, p[0]!, p[1]!, 8)) {
+        shown++;
+        expect(out[i * 2]!).toBeCloseTo(p[0]!, 2);
+        expect(out[i * 2 + 1]!).toBeCloseTo(p[1]!, 2);
+      } else expect(Number.isNaN(out[i * 2]!)).toBe(true);
+    }
+    expect(shown).toBeGreaterThan(5);
+    expect(shown).toBeLessThan(100);
   });
 });
 

@@ -7,7 +7,6 @@
       "dependencies": {
         "@better-auth/passkey": "^1.7",
         "@geoql/v-maplibre": "^3.0.1",
-        "@iconify-json/heroicons": "^1.2.3",
         "@iconify-json/lucide": "^1.2.116",
         "@nuxt/ui": "^4.9.0",
         "@tauri-apps/api": "^2.11.1",
@@ -202,8 +201,6 @@
     "@geoql/v-maplibre": ["@geoql/v-maplibre@3.0.1", "", { "dependencies": { "maplibre-gl": "^6.10.0", "pmtiles": "^4.5.0" }, "peerDependencies": { "3d-tiles-renderer": "^0.5.0", "3d-tiles-rendererjs-3dgs-plugin": "^0.1.15", "@deck.gl/aggregation-layers": "^9.3.0", "@deck.gl/core": "^9.3.0", "@deck.gl/geo-layers": "^9.3.0", "@deck.gl/layers": "^9.3.0", "@deck.gl/mapbox": "^9.3.0", "@deck.gl/mesh-layers": "^9.3.0", "@developmentseed/deck.gl-geotiff": "^0.7.0", "@developmentseed/deck.gl-raster": "^0.7.0", "@developmentseed/deck.gl-zarr": "^0.7.0", "@developmentseed/geotiff": "^0.7.0", "@developmentseed/proj": "^0.7.0", "@dvt3d/maplibre-three-plugin": "^1.7.0", "@geoql/maplibre-gl-starfield": "^0.1.0", "@sparkjsdev/spark": "^2.1.0", "apache-arrow": "^17.0.0", "maplibre-gl-lidar": "^0.16.0", "maplibre-gl-wind": "^0.2.0", "three": ">=0.176.0", "vue": "^3.5.0", "zarrita": "^0.7.0" }, "optionalPeers": ["3d-tiles-renderer", "3d-tiles-rendererjs-3dgs-plugin", "@deck.gl/aggregation-layers", "@deck.gl/core", "@deck.gl/geo-layers", "@deck.gl/layers", "@deck.gl/mapbox", "@deck.gl/mesh-layers", "@developmentseed/deck.gl-geotiff", "@developmentseed/deck.gl-raster", "@developmentseed/deck.gl-zarr", "@developmentseed/geotiff", "@developmentseed/proj", "@dvt3d/maplibre-three-plugin", "@geoql/maplibre-gl-starfield", "@sparkjsdev/spark", "apache-arrow", "maplibre-gl-lidar", "maplibre-gl-wind", "three", "zarrita"] }, "sha512-SPo1fE99Abi17cbaDqD+Q+pwR0O16Hf2Wgp23ikLs2IX6mrl7MiG6/JCq+ZVwpgmf8E5TJDTSKdjkyJaDpBdYQ=="],
 
     "@hexagon/base64": ["@hexagon/base64@1.1.28", "", {}, "sha512-lhqDEAvWixy3bZ+UOYbPwUbBkwBq5C1LAJ/xPC8Oi+lL54oyakv/npbA0aU2hgCsx/1NUd4IBvV03+aUBWxerw=="],
-
-    "@iconify-json/heroicons": ["@iconify-json/heroicons@1.2.3", "", { "dependencies": { "@iconify/types": "*" } }, "sha512-n+vmCEgTesRsOpp5AB5ILB6srsgsYK+bieoQBNlafvoEhjVXLq8nIGN4B0v/s4DUfa0dOrjwE/cKJgIKdJXOEg=="],
 
     "@iconify-json/lucide": ["@iconify-json/lucide@1.2.116", "", { "dependencies": { "@iconify/types": "*" } }, "sha512-mbwPmiUXaZyLMSeQOxiTqz2fmZikD9qiGnMBiev47UUNY9uGCEgMg9iUYwaJzCtJTDtAIyK4vokfIpqsVorgSw=="],
 

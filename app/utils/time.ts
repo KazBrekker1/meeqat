@@ -79,12 +79,6 @@ export function parseYyyyMmDd(
   return { year, month, day };
 }
 
-export function addDays(date: Date, days: number): Date {
-  const d = new Date(date);
-  d.setDate(d.getDate() + days);
-  return d;
-}
-
 export function ddmmyyyyToYyyymmdd(ddmmyyyy: string): string | null {
   const m = ddmmyyyy.match(/^(\d{2})-(\d{2})-(\d{4})$/);
   if (!m) return null;

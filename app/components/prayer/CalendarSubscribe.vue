@@ -204,7 +204,7 @@ async function copyLink(): Promise<void> {
     toast.add({
       title: "Link copied",
       color: "success",
-      icon: "heroicons:check-circle-20-solid",
+      icon: "lucide:circle-check",
     });
   } catch {
     toast.add({ title: "Couldn't copy the link", description: feedUrl.value, color: "error" });

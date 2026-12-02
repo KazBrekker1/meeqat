@@ -1,4 +1,4 @@
-import { ref, shallowRef } from "vue";
+import { readonly, ref, shallowRef } from "vue";
 import type { SkyPick } from "@/utils/sky/describe";
 import type { ViewState } from "@/utils/sky/view";
 import { clamp, wrapPi } from "@/utils/sky/vec";
@@ -55,7 +55,92 @@ function stopGlide() {
   glideFrame = 0;
 }
 
+// ── Transitions ─────────────────────────────────────────────────────────────
+// The flags below (isOpen, available, moonHidden, leaving, closeRequests) are only ever changed
+// through these, so the combinations stay valid: open = Moon hidden, not leaving; close = leaving
+// until `finishLeave()`, Moon hidden until `moonLanded()`.
+
+/** Explore opens on exactly the home sky (RealSky's backdrop), the Moon handed over to explore. */
+function open() {
+  stopGlide();
+  view.value = { alt: backdrop.alt, az: backdrop.az, fovDeg: backdrop.fovDeg };
+  time.value = null;
+  selection.value = null;
+  leaving.value = false;
+  moonHidden.value = true;
+  isOpen.value = true;
+}
+
+/** Leave explore: the page stays hidden while the sky cross-fades back (until `finishLeave()`). */
+function close() {
+  stopGlide();
+  selection.value = null;
+  hoverFigure.value = -1;
+  time.value = null;
+  leaving.value = true;
+  isOpen.value = false;
+}
+
+/** The cross-fade back to the home sky is over: the page shows again. */
+function finishLeave() {
+  leaving.value = false;
+}
+
+/** The Moon is back in the orbit (flown home, or never left): the orbit shows its own again. */
+function moonLanded() {
+  moonHidden.value = false;
+}
+
+/** Closing with nothing to animate (no frame to freeze, no Moon to fly): everything shows at once. */
+function settle() {
+  finishLeave();
+  moonLanded();
+}
+
+/** Back to the closed state, with no animation (the page or its sky is going away). */
+function reset() {
+  stopGlide();
+  isOpen.value = false;
+  time.value = null;
+  selection.value = null;
+  hoverFigure.value = -1;
+  settle();
+}
+
+/** RealSky: the sky can (not) be drawn, and so explored. */
+function setAvailable(ok: boolean) {
+  available.value = ok;
+}
+
+/** RealSky: the sky can no longer be drawn while exploring; whoever drives the route closes explore. */
+function requestClose() {
+  closeRequests.value++;
+}
+
 /** Explore mode's state for this window: RealSky draws it, sky/Explore.vue drives it. */
 export function useSkyExplore() {
-  return { isOpen, available, view, time, selection, hoverFigure, moonHidden, leaving, closeRequests, backdrop, glide, stopGlide };
+  return {
+    // read-only flags: change them through the transitions
+    isOpen: readonly(isOpen),
+    available: readonly(available),
+    moonHidden: readonly(moonHidden),
+    leaving: readonly(leaving),
+    closeRequests: readonly(closeRequests),
+    // what the user is looking at and has picked
+    view,
+    time,
+    selection,
+    hoverFigure,
+    backdrop,
+    glide,
+    stopGlide,
+    open,
+    close,
+    finishLeave,
+    moonLanded,
+    settle,
+    reset,
+    setAvailable,
+    requestClose,
+  };
 }

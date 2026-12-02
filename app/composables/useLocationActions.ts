@@ -1,9 +1,10 @@
 import { nextTick } from "vue";
 import { cue } from "@/utils/sounds";
+import { createLatest } from "@/utils/async";
 
-// Each new point takes the next number, so a slow place-name lookup for an
+// Each new point takes the next token, so a slow place-name lookup for an
 // earlier point can't overwrite the label of the current one.
-let placeNameSeq = 0;
+const placeNames = createLatest();
 
 /**
  * Changing the place prayer times are shown for: a curated city, a picked point
@@ -58,7 +59,7 @@ export function useLocationActions() {
   /** Returns the fetch when one starts, so callers can react to it. */
   function setGpsLocation(coords: { lat: number; lng: number; label?: string } | null): Promise<void> | undefined {
     let fetching: Promise<void> | undefined;
-    const seq = ++placeNameSeq;
+    const token = placeNames.next();
     if (coords) {
       gpsLat.value = coords.lat;
       gpsLng.value = coords.lng;
@@ -69,7 +70,7 @@ export function useLocationActions() {
       gpsCity.value = coords.label ?? null;
       if (!coords.label) {
         reverseGeocode(coords.lat, coords.lng).then((name) => {
-          if (seq === placeNameSeq) gpsCity.value = name;
+          if (placeNames.isCurrent(token)) gpsCity.value = name;
         });
       }
     } else {

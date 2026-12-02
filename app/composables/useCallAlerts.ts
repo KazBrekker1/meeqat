@@ -24,11 +24,7 @@ const reminders = new Map<string, { at: string; timer: ReturnType<typeof setTime
 const CALLS_CHANNEL_ID = "together-calls";
 let channelReady: Promise<void> | null = null;
 
-/**
- * The one place a call alert becomes a system notification in the native apps.
- * Unit C's Rust listener will notify on desktop while the window is hidden; to
- * avoid doubles, switch the desktop case off here once it lands.
- */
+/** The one place a call alert becomes a system notification on Android (desktop: see rustOwnsAlerts). */
 async function notifyCall(title: string, body: string): Promise<void> {
   try {
     if (!(await isPermissionGranted())) return;
