@@ -196,6 +196,7 @@
 </template>
 
 <script lang="ts" setup>
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getSecondsOfDay } from "@/utils/time";
 import { MAIN_PRAYER_KEYS_SET } from "@/constants/prayers";
 import { getPlatform } from "@/utils/platform";
@@ -316,8 +317,17 @@ watch(
   { immediate: true },
 );
 
+let unlistenOpenSettings: UnlistenFn | null = null;
+
 onMounted(() => {
   void loadOffset(); // dev builds on Android keep the mocked clock across launches
+  if (getPlatform() === "desktop") {
+    void listen("meeqat:open-settings", () => {
+      showSettingsModal.value = true;
+    }).then((off) => {
+      unlistenOpenSettings = off;
+    });
+  }
   // Download the dialogs' code once the page is idle, so the first open doesn't wait on it.
   const prefetch = () => {
     void import("@/components/prayer/CalendarDrawer.vue");
@@ -331,6 +341,11 @@ onMounted(() => {
   // Pray Together call alerts: starts only if already signed in (on the apps this
   // also restores the saved session) — never prompts sign-in from here.
   void callAlerts.start();
+});
+
+onBeforeUnmount(() => {
+  unlistenOpenSettings?.();
+  unlistenOpenSettings = null;
 });
 
 // A prayer's time arrives while the app is open: the next-prayer pointer moves past a

@@ -52,6 +52,10 @@ pub fn run() {
             #[cfg(desktop)]
             tray::hide_tray_popover,
             #[cfg(desktop)]
+            tray::tray_open_app,
+            #[cfg(desktop)]
+            tray::get_tray_placement,
+            #[cfg(desktop)]
             tray::set_tray_snapshot,
             #[cfg(desktop)]
             tray::get_tray_snapshot,

@@ -117,7 +117,15 @@ function anchorPoint(w: number, h: number, dpr: number) {
   const a = anchor.value;
   if (!a || !a.el.isConnected || !root.value) return { x: w / 2, y: h * 0.3, r: Math.min(w, h) * 0.12 };
   const r = a.el.getBoundingClientRect(), base = root.value.getBoundingClientRect();
-  return { x: (r.left + r.width / 2 - base.left) * dpr, y: (r.top + r.height / 2 - base.top) * dpr, r: a.moonRadius * dpr };
+  // Compensate for any ancestor CSS scale (e.g. the tray panel's scale(0.97) -> 1 spring) so the
+  // sky stays pinned to the Moon's exact pixel centre throughout the animation.
+  const sx = root.value.clientWidth ? base.width / root.value.clientWidth : 1;
+  const sy = root.value.clientHeight ? base.height / root.value.clientHeight : 1;
+  return {
+    x: ((r.left + r.width / 2 - base.left) / (sx || 1)) * dpr,
+    y: ((r.top + r.height / 2 - base.top) / (sy || 1)) * dpr,
+    r: a.moonRadius * dpr,
+  };
 }
 
 // ── The Moon in the user's style, for explore ───────────────────────────────

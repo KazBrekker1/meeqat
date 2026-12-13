@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "tray",
-  "description": "The tray popover (app/pages/tray.vue): events, sizing/dragging itself, bringing the main window up, and the shared settings store. No updater, notifications, opener or deep links.",
+  "description": "The tray popover (app/pages/tray.vue): events, bringing the main window up via Rust commands, and the shared settings store. No updater, notifications, opener or deep links.",
   "platforms": ["linux", "macOS", "windows"],
   "windows": [
     "tray"
@@ -9,10 +9,6 @@
   "permissions": [
     "core:event:default",
     "core:window:default",
-    "core:window:allow-set-size",
-    "core:window:allow-start-dragging",
-    "core:window:allow-show",
-    "core:window:allow-set-focus",
     "core:resources:default",
     "store:default",
     "os:default"

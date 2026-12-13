@@ -34,9 +34,104 @@ impl Rect {
     }
 }
 
+/// Which edge of the transparent host window the floating panel card hangs from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edge {
+    /// Below the icon: macOS menu bar, top taskbar, or overflow icon near the top.
+    Top,
+    /// Above the icon: bottom/side taskbar, or overflow icon with room above it.
+    Bottom,
+}
+
+/// Where the transparent host window goes, and how the floating card inside it anchors to the icon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelPlacement {
+    /// Host window frame in placement space (AppKit points on macOS, physical px elsewhere).
+    pub rect: Rect,
+    /// Edge nearest the tray icon (card hangs from here and slides from here).
+    pub edge: Edge,
+    /// Icon's horizontal centre in logical px from the host window's left edge:
+    /// the card's CSS `transform-origin` grows right out of the clicked item.
+    pub origin_x: f64,
+}
+
+/// Minimum vertical room above an icon inside the work area (Windows overflow flyout) before
+/// opening above it instead of below.
+const MIN_ROOM: f64 = 260.0;
+/// Gap between a side taskbar icon and the panel's near edge (logical px).
+const PAD_NEAR: f64 = 6.0;
+
+/// Place a transparent steady-height host window (`panel_w + 2 * pad_x` wide, up to `steady_h`
+/// tall) anchored to `anchor` on a display with `work` (visible work area) and `bounds` (full
+/// display bounds). All rects share placement space; `unit` is placement-space px per logical px
+/// (`1.0` on macOS, scale factor on Windows/Linux).
+#[allow(clippy::too_many_arguments)]
+pub fn place_panel(
+    anchor: Rect,
+    work: Rect,
+    bounds: Rect,
+    panel_w: f64,
+    pad_x: f64,
+    steady_h: f64,
+    screen_margin: f64,
+    unit: f64,
+    mac: bool,
+) -> PanelPlacement {
+    let w = (panel_w + 2.0 * pad_x) * unit;
+    let margin = screen_margin * unit;
+    let pad_x_u = pad_x * unit;
+    let full = steady_h * unit;
+    let (icx, icy) = anchor.center();
+
+    let above_work = icy < work.y;
+    let below_work = icy >= work.bottom();
+    let beside_work = icx < work.x || icx >= work.right();
+
+    // Horizontal: keep the visible card (inset by `pad_x` inside the shadow gutter) at least
+    // `screen_margin` inside the work area; snap beside a side taskbar.
+    let lo = work.x + margin - pad_x_u;
+    let hi = (work.right() - margin - w + pad_x_u).max(lo);
+    let x = if beside_work && !above_work && !below_work {
+        if icx < work.x { lo } else { hi }
+    } else {
+        (icx - w / 2.0).clamp(lo, hi)
+    };
+
+    let (edge, y, h) = if mac || above_work {
+        // On macOS over a full-screen app, work.y can be 0 while the revealed menu bar sits above.
+        let top = anchor.bottom().max(work.y);
+        let bottom = if mac { bounds.bottom() } else { work.bottom() } - margin;
+        (Edge::Top, top, full.min((bottom - top).max(0.0)))
+    } else if below_work {
+        let bottom = work.bottom();
+        let h = full.min((work.h - margin).max(0.0));
+        (Edge::Bottom, bottom - h, h)
+    } else if beside_work {
+        let bottom = (anchor.bottom() + PAD_NEAR * unit).clamp(work.y + margin, work.bottom());
+        let h = full.min((bottom - work.y - margin).max(0.0));
+        (Edge::Bottom, bottom - h, h)
+    } else if anchor.y - work.y >= MIN_ROOM * unit {
+        let bottom = anchor.y;
+        let h = full.min((bottom - work.y - margin).max(0.0));
+        (Edge::Bottom, bottom - h, h)
+    } else {
+        let top = anchor.bottom();
+        (Edge::Top, top, full.min((work.bottom() - margin - top).max(0.0)))
+    };
+
+    let origin_x = ((icx - x) / unit).clamp(pad_x, pad_x + panel_w);
+    PanelPlacement {
+        rect: Rect::new(x, y, w, h),
+        edge,
+        origin_x,
+    }
+}
+
 /// Top-left corner for a popover of `size`: centred under `anchor` (the tray icon),
 /// or above it when it doesn't fit below (a bottom taskbar), kept inside `work`
 /// (the icon's screen minus menu bar / taskbar / Dock).
+#[cfg(test)]
 pub fn place(anchor: Rect, work: Rect, size: (f64, f64), margin: f64) -> (f64, f64) {
     let (w, h) = size;
     let mut y = anchor.bottom() + margin;
@@ -222,5 +317,85 @@ mod tests {
     fn a_popover_taller_than_the_work_area_starts_at_its_top() {
         let work = Rect::new(0.0, 30.0, 800.0, 300.0);
         assert_eq!(place(Rect::new(400.0, 0.0, 20.0, 30.0), work, SIZE, MARGIN).1, 30.0);
+    }
+
+    #[test]
+    fn place_panel_keeps_card_inside_screen_margin_and_tracks_icon_origin() {
+        let screens = laptop_and_external();
+        let ext = screens[1];
+        let panel_w = 344.0;
+        let pad_x = 24.0;
+        let steady_h = 560.0;
+        let margin = 8.0;
+
+        // Centred under an icon with plenty of room: origin_x is the window centre.
+        let mid = place_panel(
+            Rect::new(3880.0, 0.0, 100.0, 30.0),
+            ext.work,
+            ext.frame,
+            panel_w,
+            pad_x,
+            steady_h,
+            margin,
+            1.0,
+            true,
+        );
+        assert_eq!(mid.edge, Edge::Top);
+        assert_eq!(mid.rect.y, 30.0);
+        assert_eq!(mid.rect.w, panel_w + 2.0 * pad_x);
+        assert_eq!(mid.rect.h, steady_h);
+        assert_eq!(mid.rect.center().0, 3930.0);
+        assert_eq!(mid.origin_x, mid.rect.w / 2.0);
+
+        // Near the right edge: the visible card stops `margin` from the edge while the shadow
+        // gutter extends to the edge, and `origin_x` shifts right to stay on the icon.
+        let edge = place_panel(
+            Rect::new(4560.0, 0.0, 50.0, 30.0),
+            ext.work,
+            ext.frame,
+            panel_w,
+            pad_x,
+            steady_h,
+            margin,
+            1.0,
+            true,
+        );
+        assert_eq!(edge.rect.right() - pad_x, ext.work.right() - margin);
+        assert!(edge.origin_x > edge.rect.w / 2.0 && edge.origin_x <= pad_x + panel_w);
+
+        // Short screen: host window height clamps to fit above the bottom margin.
+        let short_bounds = Rect::new(0.0, 0.0, 1280.0, 480.0);
+        let short_work = Rect::new(0.0, 25.0, 1280.0, 455.0);
+        let short = place_panel(
+            Rect::new(900.0, 0.0, 28.0, 25.0),
+            short_work,
+            short_bounds,
+            panel_w,
+            pad_x,
+            steady_h,
+            margin,
+            1.0,
+            true,
+        );
+        assert_eq!(short.rect.bottom(), short_bounds.bottom() - margin);
+
+        // Windows bottom taskbar at 150% DPI: opens upward from the taskbar edge.
+        let unit = 1.5;
+        let win_bounds = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let win_work = Rect::new(0.0, 0.0, 1920.0, 1008.0);
+        let win = place_panel(
+            Rect::new(1700.0, 1026.0, 36.0, 36.0),
+            win_work,
+            win_bounds,
+            panel_w,
+            pad_x,
+            steady_h,
+            margin,
+            unit,
+            false,
+        );
+        assert_eq!(win.edge, Edge::Bottom);
+        assert_eq!(win.rect.bottom(), win_work.bottom());
+        assert!(win.rect.right() - pad_x * unit <= win_work.right() - margin * unit);
     }
 }

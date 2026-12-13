@@ -15,6 +15,7 @@
 mod clock;
 mod geometry;
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,14 +23,26 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Rect, WebviewWindow};
 #[cfg(not(target_os = "macos"))]
-use tauri::{PhysicalPosition, Position, Size};
+use tauri::{PhysicalPosition, PhysicalSize, Position, Size};
 
 pub use clock::TrayPrayer;
 
 pub const TRAY_ID: &str = "meeqat-tray";
 const POPOVER: &str = "tray";
-/// Gap between the tray icon and the popover, in logical pixels.
-const MARGIN: f64 = 6.0;
+const EVT_SHOW: &str = "meeqat:tray:show";
+const EVT_HIDE: &str = "meeqat:tray:hide";
+const EVT_OPEN_SETTINGS: &str = "meeqat:open-settings";
+/// The drawn floating card's logical width; the transparent host window adds `PAD_X` either side
+/// for its CSS drop shadow.
+const PANEL_W: f64 = 344.0;
+const PAD_X: f64 = 24.0;
+/// Steady logical height of the transparent host window: fits the orbit, prayers, optional Pray
+/// Together call card, footer, and the 44 px bottom shadow gutter without native window resizes.
+const STEADY_H: f64 = 560.0;
+/// The visible card never touches a screen edge.
+const SCREEN_MARGIN: f64 = 8.0;
+/// Wait for the webview's compositor exit animation (120 ms) before ordering the native window out.
+const EXIT_MS: u64 = 140;
 /// Pressing the tray icon while the popover is open can blur it (hiding it) before
 /// the press is delivered. A popover hidden this recently still counts as open for
 /// that press, so the click closes it instead of reopening it.
@@ -41,10 +54,23 @@ const CLOCK_MAX_WAIT: Duration = Duration::from_secs(15);
 #[cfg(not(target_os = "macos"))]
 const BLUR_GRACE: Duration = Duration::from_millis(300);
 
+static VISIBLE: AtomicBool = AtomicBool::new(false);
+/// Incremented on every show and hide so a delayed native hide behind an exit animation is
+/// cancelled if the user reopens the panel before `EXIT_MS` elapses.
+static GEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowEvent {
+    pub edge: geometry::Edge,
+    pub origin_x: f64,
+}
+
 #[derive(Default)]
 struct PopoverState {
     last_auto_hide: Option<Instant>,
     last_show: Option<Instant>,
+    last_show_event: Option<ShowEvent>,
     /// The tray icon was pressed while the popover was open: releasing closes it.
     press_closes: bool,
 }
@@ -97,8 +123,9 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     }
 
     let open = MenuItem::with_id(app, "open", "Open Meeqat", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Meeqat", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &settings, &PredefinedMenuItem::separator(app)?, &quit])?;
 
     let builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -106,6 +133,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         .tooltip("Meeqat")
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main(app),
+            "settings" => open_main_section(app, Some("settings")),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -122,6 +150,10 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
                     #[cfg(target_os = "macos")]
                     (MouseButton::Right, MouseButtonState::Down) => {
                         macos::popup_context_menu_async(app);
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    (MouseButton::Right, MouseButtonState::Down) => {
+                        hide(app);
                     }
                     #[cfg(target_os = "macos")]
                     (MouseButton::Left, MouseButtonState::Down) if macos::is_control_click(app) => {
@@ -171,7 +203,19 @@ fn spawn_clock(app: AppHandle, shared: Arc<(Mutex<ClockState>, Condvar)>) {
 
             if title != last_title {
                 if let Some(tray) = app.tray_by_id(TRAY_ID) {
-                    if tray.set_title(Some(&title)).is_ok() {
+                    #[cfg(target_os = "macos")]
+                    let updated = tray.set_title(Some(&title)).is_ok();
+                    #[cfg(not(target_os = "macos"))]
+                    let updated = {
+                        let tip = if title == clock::DEFAULT_TITLE {
+                            title.clone()
+                        } else {
+                            format!("{} · {title}", clock::DEFAULT_TITLE)
+                        };
+                        let _ = tray.set_title(Some(&title));
+                        tray.set_tooltip(Some(&tip)).is_ok()
+                    };
+                    if updated {
                         last_title = title;
                     }
                 }
@@ -225,40 +269,87 @@ fn popover(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window(POPOVER)
 }
 
-fn is_visible(app: &AppHandle) -> bool {
-    popover(app).and_then(|w| w.is_visible().ok()).unwrap_or(false)
+fn is_visible(_app: &AppHandle) -> bool {
+    VISIBLE.load(Ordering::Acquire)
+}
+
+fn emit_show(app: &AppHandle, ev: ShowEvent) {
+    if let Ok(mut s) = app.state::<Mutex<PopoverState>>().lock() {
+        s.last_show_event = Some(ev);
+    }
+    let _ = app.emit_to(POPOVER, EVT_SHOW, ev);
 }
 
 fn show_at(app: &AppHandle, rect: Rect) {
+    GEN.fetch_add(1, Ordering::AcqRel);
+    VISIBLE.store(true, Ordering::Release);
     if let Ok(mut s) = app.state::<Mutex<PopoverState>>().lock() {
         s.last_show = Some(Instant::now());
+    }
+    if let Some(w) = popover(app) {
+        let _ = w.set_ignore_cursor_events(false);
     }
 
     #[cfg(target_os = "macos")]
     macos::show_at(app, rect);
     #[cfg(not(target_os = "macos"))]
     if let Some(window) = popover(app) {
-        if let Some(pos) = placement(app, &window, rect) {
-            let _ = window.set_position(pos);
+        let mut ev = ShowEvent {
+            edge: geometry::Edge::Top,
+            origin_x: PAD_X + PANEL_W / 2.0,
+        };
+        if let Some(placed) = placement(app, rect) {
+            let r = placed.rect;
+            let _ = window.set_size(PhysicalSize::new(r.w.round().max(1.0) as u32, r.h.round().max(1.0) as u32));
+            let _ = window.set_position(PhysicalPosition::new(r.x.round() as i32, r.y.round() as i32));
+            ev = ShowEvent {
+                edge: placed.edge,
+                origin_x: placed.origin_x,
+            };
         }
         let _ = window.show();
         let _ = window.set_focus();
+        emit_show(app, ev);
     }
-    // Lets the page resync its clock the moment it appears.
-    let _ = app.emit_to(POPOVER, "meeqat:tray:shown", ());
 }
 
-/// Hide the popover (blur, Esc, its close button). Records the time for REOPEN_GUARD.
+/// Hide the popover (blur, Esc, outside click). Plays the webview's exit animation first,
+/// then orders the native window out once `EXIT_MS` elapses (unless reopened in the meantime).
 pub fn hide(app: &AppHandle) {
+    if !VISIBLE.swap(false, Ordering::AcqRel) {
+        return;
+    }
     if let Ok(mut s) = app.state::<Mutex<PopoverState>>().lock() {
         s.last_auto_hide = Some(Instant::now());
     }
-    #[cfg(target_os = "macos")]
-    macos::hide(app);
-    #[cfg(not(target_os = "macos"))]
+    let gen = GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = app.emit_to(POPOVER, EVT_HIDE, ());
     if let Some(w) = popover(app) {
-        let _ = w.hide();
+        // Clicks pass through immediately while the card fades out.
+        let _ = w.set_ignore_cursor_events(true);
     }
+
+    let handle = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("tray-panel-hide".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(EXIT_MS));
+            if GEN.load(Ordering::Acquire) != gen {
+                return;
+            }
+            let h = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                if GEN.load(Ordering::Acquire) != gen {
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                macos::hide(&h);
+                #[cfg(not(target_os = "macos"))]
+                if let Some(w) = popover(&h) {
+                    let _ = w.hide();
+                }
+            });
+        });
 }
 
 pub fn show_main(app: &AppHandle) {
@@ -270,11 +361,17 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
-/// Where to put the popover on Windows and Linux, whose monitors share one
-/// physical-pixel space: under (or above) the clicked icon, on the monitor that
-/// contains it.
+fn open_main_section(app: &AppHandle, section: Option<&str>) {
+    show_main(app);
+    if section == Some("settings") {
+        let _ = app.emit_to("main", EVT_OPEN_SETTINGS, ());
+    }
+}
+
+/// Where to put the transparent host window on Windows and Linux, whose monitors share one
+/// physical-pixel space: under (or above) the clicked icon, on the monitor that contains it.
 #[cfg(not(target_os = "macos"))]
-fn placement(app: &AppHandle, window: &WebviewWindow, rect: Rect) -> Option<PhysicalPosition<i32>> {
+fn placement(app: &AppHandle, rect: Rect) -> Option<geometry::PanelPlacement> {
     let monitors = app.available_monitors().ok()?;
     let mut anchor = rect_physical(&rect, &monitors);
 
@@ -289,12 +386,8 @@ fn placement(app: &AppHandle, window: &WebviewWindow, rect: Rect) -> Option<Phys
         .find(|m| monitor_rect(m).contains(anchor.center()))
         .or_else(|| monitors.first())?;
 
-    // The window's logical size, rendered at the target monitor's scale.
     let scale = monitor.scale_factor();
-    let current_scale = window.scale_factor().unwrap_or(scale);
-    let outer = window.outer_size().ok()?;
-    let size = (outer.width as f64 / current_scale * scale, outer.height as f64 / current_scale * scale);
-
+    let bounds = monitor_rect(monitor);
     let area = monitor.work_area();
     let work = geometry::Rect::new(
         area.position.x as f64,
@@ -302,8 +395,17 @@ fn placement(app: &AppHandle, window: &WebviewWindow, rect: Rect) -> Option<Phys
         area.size.width as f64,
         area.size.height as f64,
     );
-    let (x, y) = geometry::place(anchor, work, size, MARGIN * scale);
-    Some(PhysicalPosition::new(x.round() as i32, y.round() as i32))
+    Some(geometry::place_panel(
+        anchor,
+        work,
+        bounds,
+        PANEL_W,
+        PAD_X,
+        STEADY_H,
+        SCREEN_MARGIN,
+        scale,
+        false,
+    ))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -342,6 +444,25 @@ pub fn hide_tray_popover(app: AppHandle) {
     hide(&app);
 }
 
+/// Brings up the main window (optionally opening `"settings"`) and closes the tray popover.
+#[tauri::command]
+pub fn tray_open_app(app: AppHandle, section: Option<String>) {
+    open_main_section(&app, section.as_deref());
+}
+
+/// If the panel was already opened before the tray webview finished hydrating, return its
+/// current placement so it can reveal itself without waiting for another click.
+#[tauri::command]
+pub fn get_tray_placement(app: AppHandle) -> Option<ShowEvent> {
+    if !VISIBLE.load(Ordering::Acquire) {
+        return None;
+    }
+    app.state::<Mutex<PopoverState>>()
+        .lock()
+        .ok()
+        .and_then(|s| s.last_show_event)
+}
+
 #[tauri::command]
 pub fn set_tray_snapshot(app: AppHandle, state: tauri::State<'_, TraySnapshot>, payload: serde_json::Value) {
     if let Ok(mut s) = state.0.lock() {
@@ -377,7 +498,7 @@ mod macos {
 
     use tauri::tray::TrayIcon;
     use tauri::{AppHandle, Manager, Rect, WebviewWindow};
-    use tauri_nspanel::objc2_app_kit::{NSAutoresizingMaskOptions, NSEventModifierFlags, NSMenu};
+    use tauri_nspanel::objc2_app_kit::{NSAutoresizingMaskOptions, NSColor, NSEventModifierFlags, NSMenu};
     use tauri_nspanel::{tauri_panel, CollectionBehavior, ManagerExt, PanelLevel, StyleMask, WebviewWindowExt};
 
     /// Detached status-item menu (only ever touched on the main thread).
@@ -413,6 +534,13 @@ mod macos {
                 .full_screen_auxiliary()
                 .into(),
         );
+
+        // Transparent shadowless host window: the floating card inside the webview draws its own
+        // rounded shape and drop shadow into the surrounding gutter.
+        let ns_panel = panel.as_panel();
+        ns_panel.setOpaque(false);
+        ns_panel.setHasShadow(false);
+        ns_panel.setBackgroundColor(Some(&NSColor::clearColor()));
 
         let handler = TrayPanelEvents::new();
         let handle = app.clone();
@@ -522,8 +650,12 @@ mod macos {
                 .ok()
                 .flatten()
             });
-            place::under_icon(panel.as_panel(), rect, status_item, mtm);
+            let ev = place::under_icon(panel.as_panel(), rect, status_item, mtm).unwrap_or(super::ShowEvent {
+                edge: super::geometry::Edge::Top,
+                origin_x: super::PAD_X + super::PANEL_W / 2.0,
+            });
             panel.show_and_make_key();
+            super::emit_show(app, ev);
         }
     }
 
@@ -538,25 +670,23 @@ mod macos {
         use tauri::{Position, Rect, Size};
         use tauri_nspanel::objc2::MainThreadMarker;
         use tauri_nspanel::objc2_app_kit::{NSEvent, NSScreen, NSWindow};
-        use tauri_nspanel::{NSPoint, NSRect};
+        use tauri_nspanel::{NSPoint, NSRect, NSSize};
 
         use crate::tray::geometry::{self, Screen};
-        use crate::tray::MARGIN;
+        use crate::tray::{ShowEvent, PAD_X, PANEL_W, SCREEN_MARGIN, STEADY_H};
 
-        /// Move the panel under the clicked menu-bar item, entirely in AppKit's global
-        /// point space (flipped to y-down for `geometry`), so no screen scale is involved.
-        pub fn under_icon(panel: &NSWindow, rect: Rect, status_item: Option<NSRect>, mtm: MainThreadMarker) {
+        /// Position and size the transparent host panel under the clicked menu-bar item in one
+        /// atomic AppKit frame update, entirely in global point space (flipped to y-down for
+        /// `geometry`), so mixed-DPI screens never distort placement.
+        pub fn under_icon(panel: &NSWindow, rect: Rect, status_item: Option<NSRect>, mtm: MainThreadMarker) -> Option<ShowEvent> {
             let ns_screens = NSScreen::screens(mtm);
             // AppKit's y axis points up from the bottom of the primary screen — the one
             // at the origin, and the one the tray event's y is measured down from.
-            let Some(primary_height) = ns_screens
+            let primary_height = ns_screens
                 .iter()
                 .find(|s| s.frame().origin.x == 0.0 && s.frame().origin.y == 0.0)
                 .or_else(|| ns_screens.firstObject())
-                .map(|s| s.frame().size.height)
-            else {
-                return;
-            };
+                .map(|s| s.frame().size.height)?;
             let flip = |r: NSRect| {
                 let top = primary_height - (r.origin.y + r.size.height);
                 geometry::Rect::new(r.origin.x, top, r.size.width, r.size.height)
@@ -586,11 +716,29 @@ mod macos {
                 let under_cursor = screens.iter().position(|s| s.frame.contains(cursor));
                 (geometry::Rect::new(cursor.0, cursor.1, 0.0, 0.0), under_cursor.unwrap_or(0))
             });
-            let Some(screen) = screens.get(screen) else { return };
+            let screen = screens.get(screen)?;
 
-            let size = panel.frame().size;
-            let (x, y) = geometry::place(anchor, screen.work, (size.width, size.height), MARGIN);
-            panel.setFrameTopLeftPoint(NSPoint::new(x, primary_height - y));
+            let placed = geometry::place_panel(
+                anchor,
+                screen.work,
+                screen.frame,
+                PANEL_W,
+                PAD_X,
+                STEADY_H,
+                SCREEN_MARGIN,
+                1.0,
+                true,
+            );
+            let r = placed.rect;
+            let frame = NSRect::new(
+                NSPoint::new(r.x, primary_height - (r.y + r.h)),
+                NSSize::new(r.w, r.h),
+            );
+            panel.setFrame_display(frame, true);
+            Some(ShowEvent {
+                edge: placed.edge,
+                origin_x: placed.origin_x,
+            })
         }
     }
 }

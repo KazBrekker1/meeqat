@@ -1,82 +1,169 @@
 <template>
-  <!-- Height follows the content: fitWindowToContent() resizes the popover window, so
-       nothing ever scrolls (Tauri has no native fit-to-content window option). -->
-  <div ref="rootEl" class="w-full">
-    <CelestialSkyBackground :stars="34" :seed="11" scrim="top" :lat="coords.lat" :lng="coords.lng">
-      <div class="flex flex-col gap-2 p-3 text-white">
-        <!-- Header (draggable): place · Hijri date, close -->
-        <div class="flex items-center gap-1.5 cursor-move select-none" @mousedown="startDrag">
-          <UIcon name="lucide:map-pin" class="size-3 text-amber-300 shrink-0" />
-          <span v-if="city" dir="auto" class="text-xs font-semibold truncate">{{ city }}</span>
-          <span v-if="hijriDate" class="text-[11px] text-white/50 truncate">· {{ hijriDate }}</span>
-          <UButton icon="lucide:x" variant="ghost" color="neutral" size="xs" class="ms-auto -me-1 text-white/50" aria-label="Close" @click="closeOverlay" @mousedown.stop />
-        </div>
+  <!-- Transparent steady-size host window (Rust, src-tauri/src/tray.rs): clicking the transparent
+       shadow gutter outside the floating card closes the panel immediately. -->
+  <div
+    class="tp"
+    :data-edge="edge"
+    :data-open="open ? '' : undefined"
+    :data-placing="placing ? '' : undefined"
+    :style="{ '--tp-ox': `${originX}px` }"
+    @mousedown.self="closeOverlay"
+  >
+    <div ref="panelEl" class="tp__panel" role="dialog" aria-label="Meeqat" :inert="!open || undefined">
+      <CelestialSkyBackground :stars="40" :seed="11" scrim="none" :lat="coords.lat" :lng="coords.lng">
+        <!-- Soft vertical scrim: keeps the real night sky luminous behind the Moon and orbit,
+             and deepens smoothly under the prayer row and footer for crisp contrast. -->
+        <div class="tp__scrim" aria-hidden="true" />
 
-        <!-- Orbit (unchanged component) -->
-        <div class="flex justify-center">
-          <OrbitBumps
-            v-if="orbitPrayers.length"
-            :prayers="orbitPrayers"
-            :time="nowHHMM"
-            :now-seconds="nowSec"
-            :moon-phase="moonPhase"
-            :size="180"
-            :lat="coords.lat"
-            :lng="coords.lng"
-          >
-            <!-- Flat moon until the map is decoded (after first paint), then the real one -->
-            <div ref="trayMoon"><CelestialMoonSphere :phase="moonPhase" :lat="coords.lat" :lng="coords.lng" :size="108" :disc="(0.42 * 0.92) / 0.6" /></div>
-          </OrbitBumps>
-          <div v-else class="flex flex-col items-center gap-2 py-2 text-center">
-            <!-- 112 px canvas (glow room) in the old 72 px box: same layout, same 66 px disc -->
-            <div ref="trayMoon" class="-m-5"><CelestialMoonSphere :phase="moonPhase" :lat="coords.lat" :lng="coords.lng" :size="112" :disc="66 / 112" /></div>
-            <p class="text-xs text-white/60 max-w-[200px]">Choose a location in Meeqat to see prayer times here.</p>
-          </div>
-        </div>
-
-        <!-- Every prayer at once in one row, instead of a scrolling list -->
-        <div v-if="decoratedPrayers.length" class="grid gap-1" :style="{ gridTemplateColumns: `repeat(${decoratedPrayers.length}, minmax(0, 1fr))` }">
-          <div
-            v-for="prayer in decoratedPrayers"
-            :key="prayer.key"
-            class="rounded-lg py-1 text-center"
-            :class="prayer.isNext ? 'bg-amber-300/15 ring-1 ring-inset ring-amber-300/40' : prayer.isPast ? 'bg-white/[0.04] opacity-45' : 'bg-white/[0.05]'"
-          >
-            <div class="text-[10px] leading-tight" :class="prayer.isNext ? 'text-amber-300' : 'text-white/55'">{{ prayer.label }}</div>
-            <div class="text-[13px] font-semibold tabular-nums leading-snug" :class="prayer.isNext && 'text-amber-300'">{{ prayer.time }}</div>
-          </div>
-        </div>
-
-        <!-- Only when the chosen city's UTC offset differs from this device's -->
-        <p v-if="timezoneNote && decoratedPrayers.length" class="text-[10px] leading-tight text-white/40 text-center">{{ timezoneNote }}</p>
-
-        <!-- Pray Together: the most relevant active call (pushed by the Rust listener) -->
-        <div v-if="call" class="flex flex-col gap-1.5 rounded-lg bg-white/[0.06] p-2 ring-1 ring-inset ring-white/10">
-          <div class="flex items-center gap-1.5 min-w-0">
-            <UIcon name="lucide:users" class="size-3.5 text-amber-300 shrink-0" />
-            <span dir="auto" class="text-xs font-semibold truncate">{{ callTitle }}</span>
-            <span v-if="otherCalls" class="ms-auto shrink-0 text-[10px] text-white/45">+{{ otherCalls }} more</span>
-          </div>
-          <div class="flex items-center gap-1.5 text-[11px] leading-tight text-white/55 min-w-0">
-            <span dir="auto" class="truncate">{{ call.organizerName || "Someone" }} · {{ call.going }} going</span>
-            <span class="ms-auto shrink-0" :class="call.status === 'finalized' ? 'text-amber-300' : 'text-white/45'">{{ callStatus }}</span>
-          </div>
-          <div class="flex items-center gap-1.5">
-            <UButton label="Open" size="xs" color="neutral" variant="soft" class="flex-1 justify-center" @click="openCall" />
-            <div v-if="call.joined" class="flex flex-1 items-center justify-center gap-1 text-xs font-medium text-emerald-300">
-              <UIcon name="lucide:check" class="size-3.5" /> Going
+        <div class="tp__content">
+          <!-- Header: place & Hijri date on the left, next-prayer focus pill on the right. -->
+          <header class="tp__head">
+            <div class="tp__place">
+              <div class="tp__city-row">
+                <UIcon name="lucide:map-pin" class="size-3 text-amber-300/85 shrink-0" />
+                <span dir="auto" class="tp__city">{{ city || "Meeqat" }}</span>
+              </div>
+              <p v-if="hijriDate" class="tp__hijri">{{ hijriDate }}</p>
             </div>
-            <UButton v-else :label="joinError ? 'Retry' : 'Join'" size="xs" color="primary" class="flex-1 justify-center" :loading="joining" @click="joinCall" />
-          </div>
-        </div>
 
-        <!-- Actions -->
-        <div class="flex items-center gap-1.5">
-          <UButton label="Open Meeqat" size="sm" color="neutral" variant="soft" class="flex-1 justify-center" @click="openApp" />
-          <UButton icon="lucide:power" size="sm" color="neutral" variant="ghost" class="text-white/55" aria-label="Quit Meeqat" @click="quitApp" />
+            <div v-if="nextPrayer" class="tp__next-pill" aria-label="Next prayer">
+              <span class="tp__next-dot" aria-hidden="true" />
+              <span class="tp__next-name">{{ nextPrayer.label }}</span>
+              <span class="tp__next-time">
+                <span>{{ nextPrayer.parts.clock }}</span>
+                <span v-if="nextPrayer.parts.meridiem" class="tp__ampm">{{ nextPrayer.parts.meridiem }}</span>
+              </span>
+            </div>
+          </header>
+
+          <!-- Scrollable middle on short displays; header and footer stay pinned. -->
+          <div ref="bodyEl" class="tp__body">
+            <!-- Celestial orbit centerpiece (224 px unlocks the crisp two-line curved countdown). -->
+            <div class="tp__orbit">
+              <OrbitBumps
+                v-if="orbitPrayers.length"
+                :prayers="orbitPrayers"
+                :time="nowHHMM"
+                :now-seconds="nowSec"
+                :moon-phase="moonPhase"
+                :size="ORBIT_SIZE"
+                :lat="coords.lat"
+                :lng="coords.lng"
+              >
+                <div ref="trayMoon">
+                  <CelestialMoonSphere
+                    :phase="moonPhase"
+                    :lat="coords.lat"
+                    :lng="coords.lng"
+                    :size="MOON_CANVAS"
+                    :disc="MOON_DISC"
+                  />
+                </div>
+              </OrbitBumps>
+
+              <div v-else class="tp__empty">
+                <div ref="trayMoon" class="-m-4">
+                  <CelestialMoonSphere
+                    :phase="moonPhase"
+                    :lat="coords.lat"
+                    :lng="coords.lng"
+                    :size="124"
+                    :disc="72 / 124"
+                  />
+                </div>
+                <p class="tp__empty-text">Choose a location in Meeqat to see today’s prayer times.</p>
+                <button type="button" class="tp__btn tp__btn--pri" @click="openApp">Choose location</button>
+              </div>
+            </div>
+
+            <!-- All five prayers in one spacious row across the 344 px card. -->
+            <section v-if="decoratedPrayers.length" class="tp__prayers">
+              <div
+                class="tp__grid"
+                :style="{ gridTemplateColumns: `repeat(${decoratedPrayers.length}, minmax(0, 1fr))` }"
+              >
+                <div
+                  v-for="prayer in decoratedPrayers"
+                  :key="prayer.key"
+                  class="tp__cell"
+                  :data-next="prayer.isNext ? '' : undefined"
+                  :data-past="prayer.isPast ? '' : undefined"
+                >
+                  <span class="tp__cell-label">{{ prayer.label }}</span>
+                  <span class="tp__cell-time">
+                    <span class="tp__clock">{{ prayer.parts.clock }}</span>
+                    <span v-if="prayer.parts.meridiem" class="tp__ampm">{{ prayer.parts.meridiem }}</span>
+                  </span>
+                </div>
+              </div>
+              <p v-if="timezoneNote" class="tp__tz">{{ timezoneNote }}</p>
+            </section>
+
+            <!-- Pray Together: most relevant active call pushed by the Rust listener. -->
+            <section v-if="call" class="tp__sec tp__sec--div">
+              <div class="tp__call-row">
+                <span class="tp__tile" aria-hidden="true">
+                  <UIcon name="lucide:users" class="size-3.5" />
+                </span>
+                <div class="tp__call-text">
+                  <div class="tp__call-title-row">
+                    <span dir="auto" class="tp__call-title">{{ callTitle }}</span>
+                    <span v-if="otherCalls" class="tp__call-more">+{{ otherCalls }}</span>
+                  </div>
+                  <p class="tp__call-sub">
+                    <span dir="auto">{{ call.organizerName || "Someone" }} · {{ call.going }} going</span>
+                    <span class="tp__call-sep">·</span>
+                    <span :class="call.status === 'finalized' ? 'text-amber-300/90' : ''">{{ callStatus }}</span>
+                  </p>
+                </div>
+              </div>
+              <div class="tp__call-actions">
+                <button type="button" class="tp__btn tp__btn--grow" @click="openCall">Open</button>
+                <div v-if="call.joined" class="tp__joined">
+                  <UIcon name="lucide:check" class="size-3.5" /> Going
+                </div>
+                <button
+                  v-else
+                  type="button"
+                  class="tp__btn tp__btn--pri tp__btn--grow"
+                  :disabled="joining"
+                  @click="joinCall"
+                >
+                  {{ joining ? "Joining…" : joinError ? "Retry" : "Join" }}
+                </button>
+              </div>
+            </section>
+          </div>
+
+          <!-- Sleek native footer bar (matches macOS menu-bar popover proportions). -->
+          <footer class="tp__foot">
+            <button type="button" class="tp__fbtn" @click="openApp">
+              <UIcon name="lucide:app-window" class="size-3.5" />
+              <span>Open Meeqat</span>
+            </button>
+            <span class="tp__spacer" />
+            <button
+              type="button"
+              class="tp__icon-btn"
+              title="Settings"
+              aria-label="Open Settings"
+              @click="openSettings"
+            >
+              <UIcon name="lucide:settings-2" class="size-3.5" />
+            </button>
+            <button
+              type="button"
+              class="tp__icon-btn tp__icon-btn--danger"
+              title="Quit Meeqat"
+              aria-label="Quit Meeqat"
+              @click="quitApp"
+            >
+              <UIcon name="lucide:power" class="size-3.5" />
+            </button>
+          </footer>
         </div>
-      </div>
-    </CelestialSkyBackground>
+      </CelestialSkyBackground>
+    </div>
   </div>
 </template>
 
@@ -87,12 +174,9 @@ definePageMeta({
 });
 
 useHead({
-  htmlAttrs: { class: 'dark' }
+  htmlAttrs: { class: "dark" },
 });
 
-import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { LogicalSize } from "@tauri-apps/api/dpi";
-import { currentMonitor } from "@tauri-apps/api/window";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { MAIN_PRAYER_KEYS_SET } from "@/constants/prayers";
@@ -104,8 +188,56 @@ import type { PrayerTimingItem, TrayUpdatePayload } from "@/utils/types";
 import { formatClock, prayerName } from "@/utils/together";
 import type { NativeActiveCall } from "@/utils/togetherNative";
 import { cue, loadSoundsPreference } from "@/utils/sounds";
+import { getPlatform } from "@/utils/platform";
 
+interface TrayShowPayload {
+  edge: "top" | "bottom";
+  originX: number;
+}
 
+const ORBIT_SIZE = 220;
+const MOON_CANVAS = 132;
+const MOON_DISC = (0.42 * 0.92) / 0.6;
+const SNAPSHOT_KEY = "meeqat:tray-snapshot";
+
+function splitTime(raw: string): { clock: string; meridiem: string } {
+  const m = raw.trim().match(/^(\d{1,2}:\d{2})\s*(.+)?$/);
+  if (!m) return { clock: raw, meridiem: "" };
+  const meridiem = (m[2] ?? "").trim();
+  const clock = meridiem ? m[1]!.replace(/^0(\d:)/, "$1") : m[1]!;
+  return { clock, meridiem };
+}
+
+// --- Panel presentation & motion state ------------------------------------
+const open = ref(false);
+const placing = ref(false);
+const edge = ref<"top" | "bottom">("top");
+const originX = ref(196);
+const panelEl = ref<HTMLElement | null>(null);
+const bodyEl = ref<HTMLElement | null>(null);
+
+let showSeq = 0;
+
+async function onShow(payload: TrayShowPayload) {
+  const mine = ++showSeq;
+  localNow.value = new Date();
+  placing.value = true;
+  edge.value = payload.edge;
+  originX.value = payload.originX;
+  await nextTick();
+  if (mine !== showSeq) return;
+  // Reading layout commits the closed transform at the new edge/origin so opening springs from it.
+  void panelEl.value?.offsetHeight;
+  placing.value = false;
+  open.value = true;
+}
+
+function onHide() {
+  showSeq++;
+  open.value = false;
+}
+
+// --- Schedule & place state -----------------------------------------------
 const pushedHijriDate = ref<string>("");
 const city = ref<string>("");
 const countryCode = ref<string>("");
@@ -114,12 +246,10 @@ const prayers = ref<PrayerTimingItem[]>([]);
 const upcomingDays = ref<Record<string, PrayerTimingItem[]>>({});
 const coords = ref<{ lat: number | null; lng: number | null }>({ lat: null, lng: null });
 
-// --- Local clock ---------------------------------------------------------
-// The tray derives countdown / next-prayer / Hijri date / moon phase LOCALLY from
-// a ticking clock rather than from a per-second push by the main window. The main
-// window's timer is throttled/paused while it's hidden (exactly when the tray is in
-// use). The tray webview is live whenever it's shown, so its own clock + the 7-day
-// snapshot keep everything current even across midnight.
+// --- Local clock ----------------------------------------------------------
+// The tray derives countdown, next-prayer, Hijri date and moon phase locally from
+// its own ticking clock + the 7-day rolling snapshot, so it stays current even
+// while the main window is hidden/throttled and across midnight.
 const localNow = ref<Date>(new Date());
 let clockId: ReturnType<typeof setInterval> | null = null;
 const nowSec = computed(() => {
@@ -137,19 +267,23 @@ const hijriDate = computed(() => {
 
 const moonPhase = computed(() => lunarPhase(localNow.value));
 
-// Today's prayers from the 7-day cache when available (rolls over at midnight while
-// the main window stays hidden), falling back to the last pushed single-day list.
 const activePrayers = computed(() => {
   const forToday = upcomingDays.value[todayDateKey.value];
   return forToday?.length ? forToday : prayers.value;
 });
 
-// Prayers decorated with LOCAL next/past flags (overriding any stale pushed flags).
 const decoratedPrayers = computed(() => {
-  const list = activePrayers.value.filter((p) => typeof p.minutes === "number");
-  // All passed → next is tomorrow's first.
-  return flagPrayers(list, indexOfNextToday(list, nowSec.value));
+  const list = activePrayers.value
+    .filter((p) => typeof p.minutes === "number")
+    .slice()
+    .sort((a, b) => (a.minutes as number) - (b.minutes as number));
+  return flagPrayers(list, indexOfNextToday(list, nowSec.value)).map((p) => ({
+    ...p,
+    parts: splitTime(p.time),
+  }));
 });
+
+const nextPrayer = computed(() => decoratedPrayers.value.find((p) => p.isNext) ?? null);
 
 const orbitPrayers = computed(() =>
   decoratedPrayers.value.map((p) => ({
@@ -157,27 +291,23 @@ const orbitPrayers = computed(() =>
     time: hhmm(p.minutes as number),
     isNext: p.isNext,
     isPast: p.isPast,
-  }))
+  })),
 );
 
-// "Now" position for the orbit, from the local clock.
 const nowHHMM = computed(() => hhmm(Math.floor(nowSec.value / 60)));
 
-// The real sky behind the popover is pinned to the Moon (disc radius in CSS px: 108 × 0.644 / 2 in
-// the orbit, 66 / 2 without times).
+// Pin the real night sky to the Moon's exact disc centre and radius.
 const trayMoon = ref<HTMLElement | null>(null);
 watch(
   [trayMoon, () => orbitPrayers.value.length > 0],
   ([el, inOrbit], prev) => {
     if (prev?.[0] && prev[0] !== el) clearSkyAnchor(prev[0]);
-    setSkyAnchor(el, inOrbit ? (108 * (0.42 * 0.92)) / 0.6 / 2 : 33);
+    setSkyAnchor(el, inOrbit ? (MOON_CANVAS * MOON_DISC) / 2 : 36);
   },
   { immediate: true, flush: "post" },
 );
 
-// --- Pray Together call card ------------------------------------------------
-// Rust (src-tauri/src/together.rs) owns the realtime connection and sends the active
-// calls, most relevant first; the card shows the first. Never fetched from here.
+// --- Pray Together active call --------------------------------------------
 const calls = ref<NativeActiveCall[]>([]);
 const call = computed(() => calls.value[0] ?? null);
 const otherCalls = computed(() => Math.max(0, calls.value.length - 1));
@@ -193,6 +323,9 @@ const callStatus = computed(() => {
 const joining = ref(false);
 const joinError = ref(false);
 
+// Smoothly glide card height when a Pray Together call or timezone note appears/disappears.
+useHeightGlide(bodyEl, () => `${Boolean(call.value)}|${Boolean(timezoneNote.value)}|${orbitPrayers.value.length > 0}`);
+
 async function joinCall() {
   const c = call.value;
   if (!c || joining.value) return;
@@ -200,7 +333,6 @@ async function joinCall() {
   joinError.value = false;
   try {
     await invoke("together_join_call", { callId: c.id });
-    // Settings live in the main window; read the shared store for the current choice.
     void loadSoundsPreference().then(() => cue("callJoined"));
   } catch (e) {
     joinError.value = true;
@@ -220,102 +352,73 @@ async function openCall() {
   }
 }
 
-// --- Fit the popover window to its content --------------------------------
-// Tauri 2.11 still has no fit-to-content window option (tauri#12420), so measure the
-// content and resize. Runs while hidden too: Rust (tray.rs) reads the window's size at
-// show time, so placement under the tray icon always uses the current height.
-const TRAY_WIDTH = 280;
-const rootEl = ref<HTMLElement | null>(null);
-let lastHeight = 0;
-let resizeObserver: ResizeObserver | null = null;
+// --- Lifecycle & Tauri event listeners ------------------------------------
+let unlistenShow: UnlistenFn | null = null;
+let unlistenHide: UnlistenFn | null = null;
+let unlistenSnapshot: UnlistenFn | null = null;
+let unlistenCalls: UnlistenFn | null = null;
 
-async function fitWindowToContent() {
-  const el = rootEl.value;
-  if (!el) return;
-  let height = Math.ceil(el.getBoundingClientRect().height);
-  try {
-    // Never taller than the screen's work area (menu bar / taskbar excluded).
-    const monitor = await currentMonitor();
-    if (monitor) height = Math.min(height, Math.floor(monitor.workArea.size.height / monitor.scaleFactor) - 16);
-  } catch {
-    // monitor info unavailable — use the measured height as-is
-  }
-  if (!height || Math.abs(height - lastHeight) < 1) return;
-  lastHeight = height;
-  try {
-    await getCurrentWebviewWindow().setSize(new LogicalSize(TRAY_WIDTH, height));
-  } catch (e) {
-    console.error("[TrayPage] Failed to fit window to content:", e);
+function onKeyDown(e: KeyboardEvent) {
+  if (e.key === "Escape" && open.value) {
+    e.preventDefault();
+    void closeOverlay();
   }
 }
 
-let unlistenSnapshot: UnlistenFn | null = null;
-let unlistenShown: UnlistenFn | null = null;
-let unlistenFocus: UnlistenFn | null = null;
-let unlistenCalls: UnlistenFn | null = null;
-
 onMounted(async () => {
-  if (rootEl.value) {
-    resizeObserver = new ResizeObserver(() => fitWindowToContent());
-    resizeObserver.observe(rootEl.value);
-  }
+  window.addEventListener("keydown", onKeyDown);
 
-  // Local 1s clock — keeps countdown/next/since live whenever the popover is open,
-  // independent of the main window's (throttled) push.
   localNow.value = new Date();
   clockId = setInterval(() => {
     localNow.value = new Date();
   }, 1000);
 
-  // Resync the clock whenever the popover gains focus (throttled timers drift while hidden).
-  unlistenFocus = await getCurrentWebviewWindow().onFocusChanged(({ payload: focused }) => {
-    if (focused) {
-      localNow.value = new Date(); // resync immediately on show
-    }
-  });
-
-  // Data, fastest source first so the popover is never blank:
-  // 1) the last snapshot this page saw (localStorage) paints immediately on launch;
-  // 2) Rust's copy of the main window's latest snapshot (always current in-session);
-  // 3) live snapshot pushes whenever the schedule, city or settings change.
+  // Fastest data source first so the popover is never blank.
   try {
     const cached = localStorage.getItem(SNAPSHOT_KEY);
     if (cached) applyPayload(JSON.parse(cached));
   } catch {
-    // ignore a corrupt cache
+    // ignore corrupt cache
   }
+
+  if (getPlatform() !== "desktop") {
+    // Browser preview fallback
+    open.value = true;
+    return;
+  }
+
+  unlistenShow = await listen<TrayShowPayload>("meeqat:tray:show", ({ payload }) => {
+    void onShow(payload);
+  });
+  unlistenHide = await listen("meeqat:tray:hide", onHide);
   unlistenSnapshot = await listen<TrayUpdatePayload>("meeqat:tray:snapshot", ({ payload }) => {
     applyPayload(payload);
     saveSnapshot(payload);
   });
-  unlistenShown = await listen("meeqat:tray:shown", () => {
-    localNow.value = new Date();
+  unlistenCalls = await listen<NativeActiveCall[]>("together:calls", ({ payload }) => {
+    calls.value = payload ?? [];
   });
+
   try {
-    const snapshot = await invoke<TrayUpdatePayload | null>("get_tray_snapshot");
+    const [snapshot, activeCalls, placement] = await Promise.all([
+      invoke<TrayUpdatePayload | null>("get_tray_snapshot").catch(() => null),
+      invoke<NativeActiveCall[]>("together_get_calls").catch(() => [] as NativeActiveCall[]),
+      invoke<TrayShowPayload | null>("get_tray_placement").catch(() => null),
+    ]);
     if (snapshot) {
       applyPayload(snapshot);
       saveSnapshot(snapshot);
     }
-  } catch {
-    // not in Tauri
-  }
-
-  // Active Pray Together calls: live pushes, plus Rust's current copy on load.
-  unlistenCalls = await listen<NativeActiveCall[]>("together:calls", ({ payload }) => {
-    calls.value = payload ?? [];
-  });
-  try {
-    calls.value = await invoke<NativeActiveCall[]>("together_get_calls");
+    calls.value = activeCalls ?? [];
+    // Opened before this webview finished hydrating: catch up immediately.
+    if (placement) void onShow(placement);
   } catch {
     // not in Tauri
   }
 });
 
-const SNAPSHOT_KEY = "meeqat:tray-snapshot";
-
 function saveSnapshot(payload: TrayUpdatePayload) {
-  if (!payload?.timingsList?.length) return; // keep the last complete snapshot cached
+  if (!payload?.timingsList?.length) return;
   try {
     localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(payload));
   } catch {
@@ -323,26 +426,20 @@ function saveSnapshot(payload: TrayUpdatePayload) {
   }
 }
 
-// We only consume the slowly-changing data (prayer times, dates, place);
-// countdown/next/Hijri/moon phase are derived locally from the tray's own clock.
 function applyPayload(payload: TrayUpdatePayload) {
   if (!payload) return;
   if (payload.hijriDate) pushedHijriDate.value = payload.hijriDate;
   if (payload.city) city.value = payload.city;
   if (payload.countryCode !== undefined) countryCode.value = payload.countryCode;
   if (payload.lat !== undefined && payload.lng !== undefined) coords.value = { lat: payload.lat, lng: payload.lng };
-  // An empty list means "not loaded yet" (the main window can report the place and
-  // date before the times arrive) — never let it wipe the times already shown.
   const incoming = payload.timingsList?.filter((p) => MAIN_PRAYER_KEYS_SET.has(p.key));
   if (incoming?.length) {
     prayers.value = incoming;
-    // Sent with every full snapshot (null when it doesn't apply).
     timezoneNote.value = payload.timezoneNote ?? "";
   }
   if (payload.upcomingDays && Object.keys(payload.upcomingDays).length) {
     upcomingDays.value = payload.upcomingDays;
   }
-  // Fallback: parse Hijri date from dateLine if individual field not provided
   if (payload.dateLine && !payload.hijriDate) {
     for (const part of payload.dateLine.split(" | ")) {
       if (part.startsWith("Hijri: ")) pushedHijriDate.value = part.replace("Hijri: ", "");
@@ -351,26 +448,14 @@ function applyPayload(payload: TrayUpdatePayload) {
 }
 
 onBeforeUnmount(() => {
-  resizeObserver?.disconnect();
+  window.removeEventListener("keydown", onKeyDown);
   if (clockId) clearInterval(clockId);
+  unlistenShow?.();
+  unlistenHide?.();
   unlistenSnapshot?.();
-  unlistenShown?.();
   unlistenCalls?.();
-  if (unlistenFocus) {
-    unlistenFocus();
-  }
 });
 
-async function startDrag() {
-  try {
-    await getCurrentWebviewWindow().startDragging();
-  } catch (e) {
-    console.error("[TrayPage] Failed to start dragging:", e);
-  }
-}
-
-// The popover is shown, placed and hidden in Rust (src-tauri/src/tray.rs; an NSPanel on macOS so it
-// can appear over full-screen apps): the page only asks it to hide.
 async function closeOverlay() {
   try {
     await invoke("hide_tray_popover");
@@ -380,25 +465,505 @@ async function closeOverlay() {
 }
 
 async function openApp() {
-  await closeOverlay();
-  const main = await WebviewWindow.getByLabel("main") || WebviewWindow.getCurrent();
-  await main.show();
-  await main.setFocus();
+  try {
+    await invoke("tray_open_app", { section: null });
+  } catch (e) {
+    console.error("[TrayPage] Failed to open app:", e);
+  }
+}
+
+async function openSettings() {
+  try {
+    await invoke("tray_open_app", { section: "settings" });
+  } catch (e) {
+    console.error("[TrayPage] Failed to open settings:", e);
+  }
 }
 
 async function quitApp() {
   try {
     await invoke("quit_app");
   } catch (error) {
-    console.error("Failed to quit:", error);
+    console.error("[TrayPage] Failed to quit:", error);
   }
 }
 </script>
 
 <style>
-html, body, #__nuxt {
-  background: #0a0e22 !important;
+html,
+body,
+#__nuxt {
+  background: transparent !important;
   margin: 0 !important;
   padding: 0 !important;
+  overflow: hidden !important;
+}
+</style>
+
+<style scoped>
+/* Transparent host gutter: 24 px each side and 44 px past the far edge for the card's drop shadow. */
+.tp {
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-emphasized: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Floating card: compositor-only open/close (transform + opacity) springing from the clicked icon. */
+.tp__panel {
+  position: absolute;
+  inset-inline-start: 24px;
+  width: 344px;
+  max-width: calc(100% - 16px);
+  max-height: calc(100% - 50px);
+  border-radius: 15px;
+  overflow: hidden;
+  background: #080c1e;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.11) inset,
+    0 0 0 1px rgba(255, 255, 255, 0.13) inset,
+    0 20px 46px -12px rgba(0, 0, 0, 0.84),
+    0 4px 14px -4px rgba(0, 0, 0, 0.5);
+  color: rgba(255, 255, 255, 0.94);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(var(--tp-shift, -6px)) scale(0.97);
+  transition:
+    opacity 110ms var(--ease-exit),
+    transform 120ms var(--ease-exit);
+}
+.tp[data-edge="top"] .tp__panel {
+  --tp-shift: -6px;
+  top: 6px;
+  transform-origin: calc(var(--tp-ox, 196px) - 24px) top;
+}
+.tp[data-edge="bottom"] .tp__panel {
+  --tp-shift: 6px;
+  bottom: 12px;
+  transform-origin: calc(var(--tp-ox, 196px) - 24px) bottom;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.11) inset,
+    0 0 0 1px rgba(255, 255, 255, 0.13) inset,
+    0 8px 18px -6px rgba(0, 0, 0, 0.72),
+    0 -6px 26px -8px rgba(0, 0, 0, 0.48);
+}
+.tp[data-open] .tp__panel {
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
+  transition:
+    opacity 140ms var(--ease-standard),
+    transform 220ms var(--ease-emphasized);
+}
+.tp[data-placing] .tp__panel {
+  transition: none;
+}
+
+.tp__scrim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    rgba(6, 9, 25, 0.18) 0%,
+    rgba(6, 9, 25, 0.02) 34%,
+    rgba(8, 12, 30, 0.72) 64%,
+    rgba(8, 12, 30, 0.95) 86%
+  );
+}
+
+.tp__content {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 50px);
+}
+
+/* Header */
+.tp__head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px 2px;
+}
+.tp__place {
+  min-width: 0;
+  flex: 1;
+}
+.tp__city-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.tp__city {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  color: rgba(255, 255, 255, 0.95);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tp__hijri {
+  margin: 2px 0 0;
+  padding-inline-start: 17px;
+  font-size: 11px;
+  line-height: 1.25;
+  color: rgba(255, 255, 255, 0.5);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tp__next-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: rgba(252, 211, 77, 0.11);
+  box-shadow: 0 0 0 1px rgba(252, 211, 77, 0.24) inset;
+  font-size: 11.5px;
+  line-height: 1;
+}
+.tp__next-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: #fcd34d;
+  box-shadow: 0 0 6px rgba(252, 211, 77, 0.85);
+}
+.tp__next-name {
+  color: rgba(253, 230, 138, 0.85);
+  font-weight: 500;
+}
+.tp__next-time {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1.5px;
+  color: #fde68a;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Body */
+.tp__body {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.tp__orbit {
+  display: flex;
+  justify-content: center;
+  margin-top: -12px;
+  margin-bottom: -4px;
+  padding: 0 12px;
+}
+
+.tp__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 20px 16px 18px;
+  text-align: center;
+}
+.tp__empty-text {
+  margin: 0;
+  max-width: 220px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.62);
+}
+
+/* Prayer strip */
+.tp__prayers {
+  padding: 4px 12px 10px;
+}
+.tp__grid {
+  display: grid;
+  gap: 5px;
+}
+.tp__cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 6px 2px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.07) inset;
+  text-align: center;
+  transition: background-color 140ms var(--ease-standard);
+}
+.tp__cell[data-next] {
+  background: rgba(252, 211, 77, 0.13);
+  box-shadow:
+    0 1px 0 rgba(254, 243, 199, 0.14) inset,
+    0 0 0 1px rgba(252, 211, 77, 0.36) inset;
+}
+.tp__cell[data-past] {
+  background: rgba(255, 255, 255, 0.025);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  opacity: 0.44;
+}
+.tp__cell-label {
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: rgba(255, 255, 255, 0.56);
+  white-space: nowrap;
+}
+.tp__cell[data-next] .tp__cell-label {
+  color: rgba(253, 230, 138, 0.9);
+}
+.tp__cell-time {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 1.5px;
+  white-space: nowrap;
+  line-height: 1.25;
+  color: rgba(255, 255, 255, 0.94);
+}
+.tp__clock {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+.tp__ampm {
+  font-size: 8.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.01em;
+  opacity: 0.62;
+}
+.tp__cell[data-next] .tp__cell-time {
+  color: #fde68a;
+}
+.tp__cell[data-next] .tp__ampm {
+  opacity: 0.85;
+}
+.tp__tz {
+  margin: 7px 0 0;
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: rgba(255, 255, 255, 0.42);
+  text-align: center;
+}
+
+/* Divided sections (Pray Together active call) */
+.tp__sec {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px 12px;
+}
+.tp__sec--div {
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+}
+.tp__call-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.tp__tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: 9px;
+  background: rgba(252, 211, 77, 0.13);
+  color: #fcd34d;
+}
+.tp__call-text {
+  min-width: 0;
+  flex: 1;
+}
+.tp__call-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.tp__call-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: rgba(255, 255, 255, 0.95);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tp__call-more {
+  flex: none;
+  margin-inline-start: auto;
+  font-size: 10.5px;
+  color: rgba(255, 255, 255, 0.45);
+}
+.tp__call-sub {
+  margin: 1px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.25;
+  color: rgba(255, 255, 255, 0.52);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tp__call-sep {
+  opacity: 0.45;
+}
+.tp__call-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tp__joined {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 27px;
+  border-radius: 7px;
+  background: rgba(52, 211, 153, 0.12);
+  color: #6ee7b7;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+/* Native-style action buttons */
+.tp__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.92);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: default;
+  transition:
+    background-color 110ms var(--ease-standard),
+    filter 110ms var(--ease-standard),
+    scale 90ms var(--ease-standard);
+}
+.tp__btn--grow {
+  flex: 1;
+}
+.tp__btn--pri {
+  background: rgba(252, 211, 77, 0.18);
+  color: #fde68a;
+}
+.tp__btn:hover:not(:disabled) {
+  filter: brightness(1.22);
+}
+.tp__btn:active:not(:disabled) {
+  scale: 0.97;
+}
+.tp__btn:disabled {
+  opacity: 0.6;
+}
+
+/* Sleek native footer */
+.tp__foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(5, 8, 22, 0.44);
+}
+.tp__fbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 27px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.72);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: default;
+  transition:
+    background-color 110ms var(--ease-standard),
+    color 110ms var(--ease-standard);
+}
+.tp__fbtn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: rgba(255, 255, 255, 0.96);
+}
+.tp__fbtn:active {
+  background: rgba(255, 255, 255, 0.14);
+}
+.tp__spacer {
+  flex: 1;
+}
+.tp__icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 27px;
+  height: 27px;
+  flex: none;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.62);
+  cursor: default;
+  transition:
+    background-color 110ms var(--ease-standard),
+    color 110ms var(--ease-standard);
+}
+.tp__icon-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: rgba(255, 255, 255, 0.96);
+}
+.tp__icon-btn--danger:hover {
+  background: rgba(248, 113, 113, 0.14);
+  color: #fca5a5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tp__panel,
+  .tp[data-open] .tp__panel {
+    transform: none;
+    transition: opacity 100ms linear;
+  }
+  .tp__btn {
+    transition: none;
+  }
 }
 </style>
